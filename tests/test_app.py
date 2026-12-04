@@ -19,7 +19,7 @@ from conftest import RULES, build_docx   # noqa: E402
 
 pytest.importorskip("PySide6", reason="没装 PySide6（GUI 依赖），跳过界面冒烟")
 
-from PySide6.QtCore import QEventLoop, QTimer          # noqa: E402
+from PySide6.QtCore import QEventLoop, QTimer, Qt       # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 import app as app_module                               # noqa: E402
@@ -73,7 +73,7 @@ def sample(tmp_path, name="a.docx", **kw):
 def test_窗口能搭起来(window):
     assert window.windowTitle()
     assert window.check_btn.text() == "开始检查"
-    assert window.tabs.count() == 4, "四个结果页"
+    assert window.tabs.count() == 5, "五个结果页（含内容要求）"
     assert not window.rules_path is None
 
 
@@ -192,3 +192,67 @@ def test_出错时给中文提示不崩(window, tmp_path):
     assert "docx" in msg
     # 出错后按钮要恢复，不能把人卡住
     assert window.check_btn.isEnabled()
+
+
+def test_位置可以选中并复制(window, tmp_path):
+    """QTreeWidget 单元格里的文字不能拖选，所以位置单独放在只读输入框里。
+
+    选中行 → 输入框显示位置 → 按钮复制到剪贴板。用户要的“拖选复制”走这里。
+    """
+    src = sample(tmp_path, margins_cm=(2.54, 2.54, 3.17, 3.17),
+                 paragraphs=[("第一章 绪论", "Heading 1")])
+    window.set_input(str(src))
+    window.start_check()
+    assert wait_for(window.job)
+
+    item = None
+    for i in range(window.full_tree.topLevelItemCount()):
+        group = window.full_tree.topLevelItem(i)
+        for j in range(group.childCount()):
+            child = group.child(j)
+            if "段" in child.text(3):
+                item = child
+                break
+        if item is not None:
+            break
+    assert item is not None, "应该至少有一条带段落号的问题"
+
+    window.full_tree.setCurrentItem(item)
+    assert "段" in item.text(3), "列表里仍要显示段落号，方便排查"
+    assert window.loc_view.text() == app_module.clean_location(item.text(3))
+    window.copy_loc_btn.click()
+    assert QApplication.clipboard().text() == app_module.clean_location(item.text(3))
+
+
+def test_位置串去掉段号和首个():
+    """界面显示/复制的位置只留可搜索的文字，段号不该让人手动删。"""
+    assert app_module.clean_location("首个：1.1 油茶概述（段146）") == "1.1 油茶概述"
+    assert app_module.clean_location("首个：1.1 油茶概述…（段146）") == "1.1 油茶概述"
+    assert app_module.clean_location("表格2（表2.1 洗脱梯度）") == "表2.1 洗脱梯度"
+
+
+def test_提示类不标支持自动排版(window, tmp_path):
+    src = sample(tmp_path, paragraphs=[("正文。",)])
+    window.set_input(str(src))
+    window.start_check()
+    assert wait_for(window.job)
+
+    found = False
+    for i in range(window.full_tree.topLevelItemCount()):
+        g = window.full_tree.topLevelItem(i)
+        for j in range(g.childCount()):
+            c = g.child(j)
+            if c.text(0) == "提示":
+                found = True
+                assert c.text(4) == "—", "信息类条目不该标支持自动排版"
+                assert c.data(4, Qt.UserRole) is None
+    assert found, "这份样本应至少有一条提示"
+
+
+def test_内容要求单独一页(window, tmp_path):
+    src = sample(tmp_path, paragraphs=[("正文。",)])
+    window.set_input(str(src))
+    window.start_check()
+    assert wait_for(window.job)
+    assert window.content_tree.topLevelItemCount() > 0, "内容要求页应有字数等条目"
+    assert "内容要求" in window.status.text()

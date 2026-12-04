@@ -21,7 +21,7 @@
 | `gui_worker.py` | 界面的后台线程与错误翻译（不 import 控件，可无头测试） |
 | `build_exe.py` | 一条命令打包成单文件 exe |
 | `exp/` | 对照实验的脚本与产物 |
-| `tests/` | 150 条测试 + 变异测试（46 处） |
+| `tests/` | 188 条测试 + 变异测试（46 处） |
 
 规则在 `rules/中南林科大_硕士_学术学位_理工类.yaml`，来源是学校模板 `word/comments.xml` 里的 **39 条批注**。
 
@@ -58,11 +58,20 @@ python tests/mutation_check.py
 - **进度靠 `on_stage` 回调**，不是界面上另写一套流程。`run_check` / `apply`
   各接一个可选的关键字参数，在阶段边界回调一次；核心模块不知道 Qt 存在。
 
+## 版本号
+
+版本号只写在 `version.py`，窗口标题、日志首行、打包产物名都读它：
+`ThesisFormatter-v0.3.1.exe`、`ThesisFormatter-v0.3.1-portable.zip`。
+
+改检查项或排版行为升 minor（0.2.0 → 0.3.0），只修 bug 升 patch
+（0.2.0 → 0.2.1）。发布时给对应提交打 `v0.3.1` 标签，旧版本的 exe
+留在 `dist/` 里别删；`--clean` 只清当前版本，不动其他版本。
+
 ## 打包
 
 ```bash
-python build_exe.py            # 产物在 dist/ThesisFormatter.exe
-python build_exe.py --clean    # 先清掉上次的
+python build_exe.py            # 产物在 dist/ThesisFormatter-v0.3.1.exe
+python build_exe.py --clean    # 先清掉当前版本的产物（其他版本保留）
 ```
 
 打包时会把规则文件复制成 ASCII 名（`staged_rules/default.yaml`）再塞进 exe——
@@ -84,7 +93,7 @@ QtCore/QtWidgets，双击起得来。
 ## 测试
 
 ```bash
-python -m pytest tests/            # 150 条
+python -m pytest tests/            # 188 条
 python tests/mutation_check.py     # 故意改坏源码，看测试抓不抓得到
 ```
 

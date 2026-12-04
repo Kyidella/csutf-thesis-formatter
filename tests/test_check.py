@@ -421,3 +421,331 @@ def test_段内有换行但首行不是标题则不该报(tmp_path, rules):
     rep, _, _ = run_check(p, rules)
     assert not msgs(rep, "标题与正文同段"), \
         f"普通换行不该被当成标题与正文同段：{msgs(rep, '标题与正文同段')}"
+
+
+def test_读不出格式的段落要单独说明(tmp_path, rules):
+    """规范要求了字号字体，但一段都读不出来。
+
+    这种段不参与比对。如果不单独说明，"没报"就会被当成"没问题"——
+    检查工具最不该有的歧义。
+    """
+    from check_docx import Report, check_styles
+    from classifier import classify
+    from docmodel import load
+
+    p = build_docx(tmp_path / "t.docx", paragraphs=[("正文内容。",)])
+    d = load(p)
+    for para in d.paragraphs:
+        for k in ("size_pt", "font_cn", "font_ascii"):
+            para.pformat.pop(k, None)
+
+    rep = Report()
+    check_styles(d, classify(d), rules, rep)
+    hit = [i for i in rep.items if i["category"] == "可读性"]
+    assert hit, "读不到格式的段落必须在报告里说明，不能沉默"
+    assert "读取不到" in hit[0]["msg"]
+
+
+def test_来源区分样式与直接格式(tmp_path, rules):
+    """同一个"字号不对"，值写在样式里还是 run 上，修法完全不同。"""
+    from docx import Document
+    from conftest import set_style_font
+
+    doc = Document()
+    set_style_font(doc, "Normal", cn="宋体", en="Times New Roman", size_pt=10.5)
+    doc.add_paragraph("正文内容。")
+    p = tmp_path / "t.docx"
+    doc.save(p)
+
+    rep, _, _ = run_check(p, rules)
+    hit = msgs(rep, "字号")
+    assert hit, "字号不符要报"
+    assert "来源：样式" in hit[0], f"值来自样式定义，报告应标出来：{hit[0]}"
+
+
+def test_首行缩进继承磅值被抓到(tmp_path, rules):
+    """标题样式只写 firstLineChars=0，Normal 的 firstLine=200 仍在继承。
+
+    规范要求 0 字符，但 WPS 会按 10 磅缩进。检查器原先只看字符值，
+    报告里断言“0 字符、符合”，这正是用户说的“检测不出来”。
+    """
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    doc = Document()
+    nppr = doc.styles["Normal"].element.get_or_add_pPr()
+    nind = OxmlElement("w:ind")
+    nind.set(qn("w:firstLine"), "200")
+    nind.set(qn("w:firstLineChars"), "200")
+    nppr.append(nind)
+
+    hppr = doc.styles["Heading 1"].element.get_or_add_pPr()
+    hind = OxmlElement("w:ind")
+    hind.set(qn("w:firstLineChars"), "0")
+    hppr.append(hind)
+
+    doc.add_paragraph("第一章 绪论", style="Heading 1")
+    p = tmp_path / "t.docx"
+    doc.save(p)
+
+    rep, _, _ = run_check(p, rules)
+    hit = [i for i in rep.items
+           if i["category"] == "首行缩进" and "继承" in i["msg"]]
+    assert hit, f"继承下来的 10 磅首行缩进必须报出来：{msgs(rep, '首行缩进')}"
+    assert "10" in hit[0]["msg"]
+
+
+def test_标题缺跨页保护被抓到(tmp_path, rules):
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    doc = Document()
+    ppr = doc.styles["Heading 1"].element.get_or_add_pPr()
+    for tag in ("keepNext", "keepLines"):
+        node = ppr.find(qn(f"w:{tag}"))
+        if node is not None:
+            ppr.remove(node)
+    doc.add_paragraph("第一章 绪论", style="Heading 1")
+    p = tmp_path / "t.docx"
+    doc.save(p)
+
+    rep, _, _ = run_check(p, rules)
+    hit = msgs(rep, "跨页保护")
+    assert hit, "标题没设与下段同页必须提示"
+    assert "与下段同页" in hit[0]
+
+
+def test_排版后跨页保护不再报警(tmp_path, rules):
+    from docx import Document
+    from docx.oxml.ns import qn
+    from formatter import apply
+
+    doc = Document()
+    ppr = doc.styles["Heading 1"].element.get_or_add_pPr()
+    for tag in ("keepNext", "keepLines"):
+        node = ppr.find(qn(f"w:{tag}"))
+        if node is not None:
+            ppr.remove(node)
+    doc.add_paragraph("第一章 绪论", style="Heading 1")
+    src = tmp_path / "a.docx"
+    doc.save(src)
+    dst = tmp_path / "b.docx"
+    apply(src, rules, dst)
+
+    rep, _, _ = run_check(dst, rules)
+    assert not msgs(rep, "跨页保护"), "自动排版补上之后不该再报"
+
+
+def test_表格跨页属性给位置提示(tmp_path, rules):
+    """表格只提示、不自动改；位置要能搜到表题或首行首格。"""
+    p = build_docx(tmp_path / "t.docx", paragraphs=[("正文。",)], add_table=True)
+    rep, _, _ = run_check(p, rules)
+    hit = [i for i in rep.items if i["category"] == "表格跨页"]
+    assert hit, "表格没禁止跨页断行、没重复表头，应提示"
+    assert "表格1" in hit[0]["loc"]
+    assert "重复标题行" in hit[0]["msg"]
+
+
+def test_图注跨页只提示并给位置(tmp_path, rules):
+    """用户明确要求图注跨页只提示、手动改，不自动改。"""
+    p = build_docx(tmp_path / "t.docx",
+                   paragraphs=[("（a）甲；（b）乙；（c）丙",)])
+    rep, _, _ = run_check(p, rules)
+    hit = [i for i in rep.items if i["category"] == "图注跨页"]
+    assert hit, "图注没设段中不分页应提示"
+    assert "段中不分页" in hit[0]["msg"]
+    assert hit[0]["loc"], "提示要带位置"
+
+
+def test_图题图注之间缺同页会提示(tmp_path, rules):
+    """图题、英文题注、图注之间没设「与下段同页」，跨页会被拆开。"""
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("图3.2 差异基因的筛选和分析",),
+        ("Figure 3.2 Screening and analysis",),
+        ("（a）不同组之间差异基因数量；（b）火山图",),
+    ])
+    rep, _, _ = run_check(p, rules)
+    hit = [i for i in rep.items
+           if i["category"] == "图注跨页" and "与下段同页" in i["msg"]]
+    assert hit, "图题和图注之间的分页风险必须提示"
+    assert hit[0]["loc"], "提示要带位置"
+
+
+def _set_first_line(p, chars):
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    ppr = p._p.get_or_add_pPr()
+    ind = OxmlElement("w:ind")
+    ind.set(qn("w:firstLineChars"), str(int(round(chars * 100))))
+    ppr.append(ind)
+
+
+def test_封面缩进被抓到(tmp_path, rules):
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    doc = Document()
+    p = doc.add_paragraph("分类号：    10538      密级：")
+    _set_first_line(p, 3)
+    t = doc.add_paragraph("硕士学术学位论文")
+    t.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _set_first_line(t, 2)
+    f = doc.add_paragraph("作 者 姓 名：  张三")
+    from conftest import set_font
+    for r in f.runs:
+        set_font(r, size_pt=12)
+    _set_first_line(f, 8)
+    doc.add_paragraph("摘  要")
+    src = tmp_path / "t.docx"
+    doc.save(src)
+
+    rep, _, _ = run_check(src, rules)
+    hits = msgs(rep, "封面缩进")
+    assert hits, "封面的错误缩进必须报出来"
+    assert any("分类号" in x for x in hits)
+    assert any("6 字符" in x for x in hits)
+    fhits = msgs(rep, "封面字体")
+    assert fhits and "14" in fhits[0], "作者信息字号应为四号"
+
+
+def test_原创性声明缺失或扫描页(tmp_path, rules):
+    from docx import Document
+    from conftest import add_fake_image
+
+    # 没有声明页，也没有图
+    doc = Document()
+    doc.add_paragraph("摘  要")
+    src = tmp_path / "missing.docx"
+    doc.save(src)
+    rep, _, _ = run_check(src, rules)
+    assert any("原创性声明" in x for x in msgs(rep, "缺失章节"))
+
+    # 用扫描图代替
+    doc = Document()
+    p = doc.add_paragraph("")
+    add_fake_image(p)
+    doc.add_paragraph("摘  要")
+    src2 = tmp_path / "scan.docx"
+    doc.save(src2)
+    rep2, _, _ = run_check(src2, rules)
+    assert any("扫描页" in x for x in msgs(rep2, "原创性声明"))
+
+
+def test_原创性声明标题格式被抓到(tmp_path, rules):
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from conftest import set_font
+
+    doc = Document()
+    p = doc.add_paragraph("学位论文原创性声明")
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    for r in p.runs:
+        set_font(r, cn="黑体", size_pt=22)
+    _set_first_line(p, 2)
+    doc.add_paragraph("摘  要")
+    src = tmp_path / "t.docx"
+    doc.save(src)
+
+    rep, _, _ = run_check(src, rules)
+    hits = msgs(rep, "原创性声明")
+    assert hits and "首行缩进" in hits[0]
+
+
+def test_图表缺题注被抓到(tmp_path, rules):
+    from docx import Document
+    from conftest import add_fake_image
+
+    doc = Document()
+    doc.add_paragraph("正文。")
+    pic = doc.add_paragraph("")
+    add_fake_image(pic)
+    src = tmp_path / "img.docx"
+    doc.save(src)
+    rep, _, _ = run_check(src, rules)
+    assert any("图片缺少题注" in x for x in msgs(rep, "图表缺题注"))
+
+    doc = Document()
+    doc.add_paragraph("正文。")
+    doc.add_table(rows=1, cols=2)
+    src2 = tmp_path / "tbl.docx"
+    doc.save(src2)
+    rep2, _, _ = run_check(src2, rules)
+    assert any("表格没有题注" in x for x in msgs(rep2, "图表缺题注"))
+
+
+def test_含引用域的条目不算自动修():
+    from check_docx import fix_kind
+    assert fix_kind("字号", "reference_item", skip_fix=True) is None
+    assert fix_kind("字号", "reference_item") == "样式级"
+
+
+def test_引用域段落的不符项标记为手动(tmp_path, rules):
+    from docx import Document
+    from docx.oxml.ns import qn
+    from conftest import set_font
+
+    doc = Document()
+    doc.add_paragraph("参考文献")
+    p = doc.add_paragraph("[1] 张三. 论文[J]. 学报, 2020.")
+    for r in p.runs:
+        set_font(r, cn="宋体", en="Times New Roman", size_pt=14)
+    instr = p.add_run()._element.makeelement(qn("w:instrText"), {})
+    instr.text = " ADDIN ZOTERO_ITEM CSL_CITATION {} "
+    p.add_run()._element.append(instr)
+    src = tmp_path / "t.docx"
+    doc.save(src)
+
+    rep, _, _ = run_check(src, rules)
+    hit = [i for i in rep.items
+           if i["category"] == "字号" and i.get("key") == "reference_item"]
+    assert hit, "14pt 的参考文献条目应报字号不符"
+    assert hit[0]["skip_fix"] is True, "含引用域，不能承诺自动修"
+
+
+def test_内容要求只在超标时显示(tmp_path, rules):
+    from docx import Document
+
+    # 80 篇中文文献：数量达标，不报数量；外文占比 0%，报占比
+    doc = Document()
+    doc.add_paragraph("参考文献")
+    for i in range(80):
+        doc.add_paragraph(f"[{i + 1}] 张三. 论文[J]. 学报, 2020.")
+    src = tmp_path / "many.docx"
+    doc.save(src)
+    rep, _, _ = run_check(src, rules)
+    assert not msgs(rep, "参考文献数量"), "80 篇已达标，不该再报"
+    assert msgs(rep, "外文文献占比"), "中文文献占比 0%，应报"
+
+    # 3 篇英文文献：数量不足要报；外文占比 100%，不报
+    doc = Document()
+    doc.add_paragraph("参考文献")
+    for i in range(3):
+        doc.add_paragraph(f"[{i + 1}] ZHANG San. A study of oil tea[J]. Journal, 2020.")
+    src2 = tmp_path / "few.docx"
+    doc.save(src2)
+    rep2, _, _ = run_check(src2, rules)
+    assert msgs(rep2, "参考文献数量"), "不足 80 篇应报"
+    assert not msgs(rep2, "外文文献占比"), "外文占比已达标，不该再报"
+
+
+def test_标题字距和题注标点(tmp_path, rules):
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("致 谢", None, "center", "黑体", "Times New Roman", 16),
+        ("感谢导师。",),
+    ])
+    rep, _, _ = run_check(p, rules)
+    assert msgs(rep, "标题字距"), "“致 谢”只空 1 格应报"
+
+    p2 = build_docx(tmp_path / "c.docx", paragraphs=[
+        ("图2.1 测试图。", None, "center", "宋体", "Times New Roman", 10.5),
+    ])
+    rep2, _, _ = run_check(p2, rules)
+    assert msgs(rep2, "题注格式"), "图名末尾带句号应报"
+
+
+def test_页眉页脚边距和表格居中(tmp_path, rules):
+    p = build_docx(tmp_path / "t.docx", paragraphs=[("正文。",)], add_table=True)
+    rep, _, _ = run_check(p, rules)
+    assert msgs(rep, "页眉页脚"), "页眉/页脚边距不是 1.5cm 应报"
+    assert any("表格未居中" in x for x in msgs(rep, "图片表格格式"))

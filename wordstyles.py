@@ -133,9 +133,42 @@ def _set_indent(ppr, indent):
                       ("rightChars", "right_chars")):
         if key not in indent or indent[key] is None:
             continue
-        ind.set(f"{W}{attr}", str(int(round(indent[key] * 100))))
-        # 字符数优先，清掉同义的磅值，避免两套单位打架
-        ind.attrib.pop(f"{W}{attr.replace('Chars', '')}", None)
+        val = int(round(indent[key] * 100))
+        ind.set(f"{W}{attr}", str(val))
+        twin = attr.replace("Chars", "")
+        if val == 0:
+            # 值为 0 时必须两个单位都写。只写 Chars=0 时，WPS 会继续沿用
+            # 父样式（Normal）的 firstLine=200，标题就多出一截首行缩进。
+            # 原稿的 heading 1-4 本来两个都写 0，上一版把磅值删掉才出的问题。
+            ind.set(f"{W}{twin}", "0")
+        else:
+            # 非零时字符数优先，清掉同义磅值，避免两套单位打架。
+            ind.attrib.pop(f"{W}{twin}", None)
+
+
+def _keep_on(ppr, tag):
+    node = ppr.find(f"{W}{tag}") if ppr is not None else None
+    return node is not None and node.get(f"{W}val") not in ("0", "false")
+
+
+def _set_keep(ppr):
+    """给样式加「与下段同页」和「段中不分页」。返回是否真的改了。
+
+    pPr 的子元素有固定顺序，keepNext / keepLines 必须排在 pStyle 之后、
+    其余属性之前，不能 append 到末尾。
+    """
+    changed = False
+    for i, tag in enumerate(("keepNext", "keepLines")):
+        node = ppr.find(f"{W}{tag}")
+        if node is None:
+            node = ppr.makeelement(f"{W}{tag}", {})
+            idx = 1 if ppr.find(f"{W}pStyle") is not None else 0
+            ppr.insert(idx + i, node)
+            changed = True
+        elif node.get(f"{W}val") in ("0", "false"):
+            node.set(f"{W}val", "1")
+            changed = True
+    return changed
 
 
 def _set_align(ppr, align):
@@ -277,6 +310,17 @@ def ensure_styles(styles_root, rules, changes, notes):
         _set_indent(ppr, rule.get("indent"))
         _set_align(ppr, rule.get("align"))
         _set_outline(ppr, rule.get("outline_level"))
+
+        # 跨页保护：规范没写，但老师通常会管标题孤零零留在页底。
+        # 只动 heading 1-4 的样式定义，不影响文字外观，只影响分页位置。
+        guard = rules.get("pagination_guard") or {}
+        if (guard.get("heading_keep")
+                and key in ("heading1", "heading2", "heading3", "heading4")):
+            had = _keep_on(ppr, "keepNext") and _keep_on(ppr, "keepLines")
+            if _set_keep(ppr) and not had:
+                changes.append(StyleChange(
+                    name, "跨页保护（规范未明写）", "未设置",
+                    "与下段同页 + 段中不分页"))
 
         after = _read_style_rule_current(el)
         for field, label, unit in (("font_cn", "中文字体", ""),

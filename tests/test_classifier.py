@@ -66,7 +66,7 @@ def test_封面区不判标题():
 
 
 def test_日期不是标题():
-    assert heading_level(make_para(0, "2025年6月"))[0] is None
+    assert heading_level(make_para(0, "2026年6月"))[0] is None
     assert heading_level(make_para(0, "2025.6"))[0] is None
 
 
@@ -141,3 +141,40 @@ def test_图题表题跨区段仍能识别():
     assert ks[1] == "figure_caption"
     assert ks[2] == "table_caption"
     assert ks[3] == "table_continued"
+
+
+def test_英文图题表题和分图注也能识别():
+    """英文题注原先被当正文：排版后居中丢了、还套上首行缩进。
+
+    分图注（以（a）开头、同段有（b））同样要归到图注，不能当正文。
+    """
+    ks = keys([
+        make_para(0, "Figure 1.1 Technical route"),
+        make_para(1, "Table2.1 Elution gradients"),
+        make_para(2, "(a) Phenotypic characteristics; (b) Average fruit weight"),
+    ])
+    assert ks[0] == "figure_caption"
+    assert ks[1] == "table_caption"
+    assert ks[2] == "figure_note"
+
+
+def test_致谢右对齐落款单独归类():
+    """致谢末尾的姓名、日期原本右对齐，套正文样式会跑到左边。"""
+    ks = keys([
+        make_para(0, "致  谢"),
+        make_para(1, "感谢导师的悉心指导。"),
+        make_para(2, "张三", pformat={"align": "right"}),
+        make_para(3, "2026年6月", pformat={"align": "right"}),
+    ])
+    assert ks == ["ack_title", "ack_body", "ack_signature", "ack_signature"]
+
+
+def test_封面小类识别():
+    from classifier import cover_kind
+    assert cover_kind(make_para(0, "分类号：  10538  密级：")) == "label"
+    assert cover_kind(make_para(0, "作 者 姓 名：  张三")) == "field"
+    assert cover_kind(make_para(0, "作 者 姓 名：",
+                                pformat={"align": "right"})) == "field_label"
+    assert cover_kind(make_para(0, "学位论文原创性声明")) == "decl_title"
+    assert cover_kind(make_para(0, "硕士学术学位论文",
+                                pformat={"align": "center"})) == "center"

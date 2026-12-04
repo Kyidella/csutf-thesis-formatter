@@ -229,6 +229,14 @@ def _style_outline(styles, sid):
     return _from_styles(styles, sid, g)
 
 
+def _bool_prop(ppr, tag):
+    """读 pPr 里的布尔属性（keepNext / keepLines 之类）。缺省返回 None。"""
+    node = ppr.find(f"{W}{tag}") if ppr is not None else None
+    if node is None:
+        return None
+    return node.get(f"{W}val") not in ("0", "false")
+
+
 def _fonts_chain(styles, sid):
     """中文字体与西文字体必须各自独立沿样式链回退。
 
@@ -305,6 +313,11 @@ def _para_metrics(ppr):
             m["left_chars"] = int(lc) / 100
         elif l is not None:
             m["left_pt"] = round(int(l) / 20, 2)
+        hc, h = ind.get(f"{W}hangingChars"), ind.get(f"{W}hanging")
+        if hc is not None:
+            m["hanging_chars"] = int(hc) / 100
+        elif h is not None:
+            m["hanging_pt"] = round(int(h) / 20, 2)
 
     if jc is not None and jc.get(f"{W}val"):
         v = jc.get(f"{W}val")
@@ -312,11 +325,31 @@ def _para_metrics(ppr):
     return m
 
 
+def _ind_twips(ppr, attr):
+    """单独读 w:ind 上的磅值属性（twips → pt），不受 Chars 影响。
+
+    为什么要单独读：w:ind 可以同时有 firstLineChars 和 firstLine，常见写法
+    是子样式只写 Chars、父样式写磅值。只按 _para_metrics 的"Chars 优先"
+    口径读，会看不到继承下来的磅值——WPS 可能就按它缩进。
+    """
+    ind = ppr.find(f"{W}ind") if ppr is not None else None
+    if ind is None:
+        return None
+    v = ind.get(f"{W}{attr}")
+    return round(int(v) / 20, 2) if v is not None else None
+
+
 def _merge_metrics(styles, sid, ppr):
-    """段落级格式：段落 pPr 优先，缺的走样式链。"""
+    """段落级格式：段落 pPr 优先，缺的走样式链。
+
+    返回 (值, 来源)。来源用于报告：同一段"行距不对"，直接格式写死和
+    样式定义写错，修法完全不同。
+    """
     out = dict(_para_metrics(ppr))
+    src = {k: "para" for k in out}
     keys = ("line_spacing", "space_before", "space_after",
-            "first_line_chars", "first_line_pt", "left_chars", "left_pt", "align")
+            "first_line_chars", "first_line_pt", "left_chars", "left_pt",
+            "hanging_chars", "hanging_pt", "align")
 
     def from_style(el, k):
         return _para_metrics(el.find(f"{W}pPr")).get(k)
@@ -327,7 +360,24 @@ def _merge_metrics(styles, sid, ppr):
         v = _from_styles(styles, sid, lambda el, k=key: from_style(el, k))
         if v is not None:
             out[key] = v
-    return out
+            src[key] = "style"
+
+    # 字符单位与磅值单位分别解析。子样式只写了 Chars=0 时，父样式的
+    # firstLine=200 仍然会继承下来；上面按 key 找，看到 Chars 就停了。
+    for pkey, attr in (("first_line_pt", "firstLine"), ("left_pt", "left")):
+        if pkey in out:
+            continue
+        v = _ind_twips(ppr, attr)
+        src_name = "para"
+        if v is None:
+            v = _from_styles(
+                styles, sid,
+                lambda el, a=attr: _ind_twips(el.find(f"{W}pPr"), a))
+            src_name = "style"
+        if v is not None:
+            out[pkey] = v
+            src[pkey] = src_name
+    return out, src
 
 
 # --------------------------------------------------------------------------
@@ -346,6 +396,10 @@ class Para:
     section: int
     has_field: bool
     pformat: dict = dc_field(default_factory=dict)
+    # 每个格式值是从哪一层算出来的：run / style / theme / default。
+    # 报告要能告诉用户"这段是手工改了字体"还是"样式定义本身错了"，
+    # 两者的修法完全不同。缺键表示该值没解析出来。
+    format_src: dict = dc_field(default_factory=dict)
 
     @property
     def is_empty(self):
@@ -388,6 +442,8 @@ class Section:
     page_w_cm: float | None
     page_h_cm: float | None
     margins_cm: dict
+    header_margin_cm: float | None
+    footer_margin_cm: float | None
     n_header_refs: int
     n_footer_refs: int
     pg_num_fmt: str | None
@@ -421,22 +477,27 @@ class Doc:
 
 
 def _walk(el, out, state):
-    """按文档顺序递归产出段落，记录是否位于表格 / 内容控件内。"""
+    """按文档顺序递归产出段落，记录是否位于表格 / 内容控件内。
+
+    用计数而不是布尔：表格里套表格、内容控件里套内容控件时，
+    内层退出如果直接置 False，外层剩下的段落会被误判成表外。
+    """
     for child in el:
         tag = _tag(child)
         if tag == "p":
             in_sect = child.find(f"{W}pPr/{W}sectPr") is not None
-            out.append((child, state["in_table"], state["in_sdt"], in_sect))
+            out.append((child, bool(state["in_table"]), bool(state["in_sdt"]),
+                        in_sect))
         elif tag == "tbl":
-            state["in_table"] = True
+            state["in_table"] += 1
             _walk(child, out, state)
-            state["in_table"] = False
+            state["in_table"] -= 1
         elif tag == "sdt":
-            state["in_sdt"] = True
+            state["in_sdt"] += 1
             content = child.find(f"{W}sdtContent")
             if content is not None:
                 _walk(content, out, state)
-            state["in_sdt"] = False
+            state["in_sdt"] -= 1
         elif tag in ("tr", "tc", "sdtContent"):
             _walk(child, out, state)
 
@@ -450,7 +511,7 @@ def load(path):
     theme = load_theme(z)
 
     raw = []
-    _walk(body, raw, {"in_table": False, "in_sdt": False})
+    _walk(body, raw, {"in_table": 0, "in_sdt": 0})
 
     paragraphs, fields = [], []
     section_idx, section_first = 0, [0]
@@ -483,12 +544,23 @@ def load(path):
         # 有效字体/字号：run 级（加权众数）→ 样式链。
         # eastAsia 与 ascii 分别回退——混在一起会漏判西文字体。
         ea, asc, sz = _dominant_run_format(el)
+        fsrc = {}
+        if ea is not None:
+            fsrc["font_cn"] = "run"
+        if asc is not None:
+            fsrc["font_ascii"] = "run"
+        if sz is not None:
+            fsrc["size_pt"] = "run"
         if ea is None or asc is None:
             cea, casc = _fonts_chain(styles, chain_id)
-            ea = ea if ea is not None else cea
-            asc = asc if asc is not None else casc
+            if ea is None and cea is not None:
+                ea, fsrc["font_cn"] = cea, "style"
+            if asc is None and casc is not None:
+                asc, fsrc["font_ascii"] = casc, "style"
         if sz is None:
-            sz = _from_styles(styles, chain_id, _sz)
+            sz_style = _from_styles(styles, chain_id, _sz)
+            if sz_style is not None:
+                sz, fsrc["size_pt"] = sz_style, "style"
         # 主题字体引用（w:asciiTheme="minorHAnsi" 这类）。
         # 注意：rFonts 在 run 里，不在 w:p 的直接子级（w:p 下面只有 pPr）。
         if ea is None or asc is None:
@@ -503,20 +575,40 @@ def load(path):
                     if rf is not None:
                         break
             tea, tasc = _theme_font(theme, rf)
-            ea = ea if ea is not None else tea
-            asc = asc if asc is not None else tasc
+            if ea is None and tea is not None:
+                ea, fsrc["font_cn"] = tea, "theme"
+            if asc is None and tasc is not None:
+                asc, fsrc["font_ascii"] = tasc, "theme"
         # 最后一层：文档级默认
-        ea = ea if ea is not None else defaults.get("font_cn")
-        asc = asc if asc is not None else defaults.get("font_ascii")
-        sz = sz if sz is not None else defaults.get("size_pt")
+        if ea is None and defaults.get("font_cn") is not None:
+            ea, fsrc["font_cn"] = defaults["font_cn"], "default"
+        if asc is None and defaults.get("font_ascii") is not None:
+            asc, fsrc["font_ascii"] = defaults["font_ascii"], "default"
+        if sz is None and defaults.get("size_pt") is not None:
+            sz, fsrc["size_pt"] = defaults["size_pt"], "default"
 
-        pformat = _merge_metrics(styles, chain_id, ppr)
+        pformat, psrc = _merge_metrics(styles, chain_id, ppr)
         pformat["font_cn"], pformat["font_ascii"], pformat["size_pt"] = ea, asc, sz
+        psrc.update(fsrc)
+
+        # 跨页保护属性也按"段落 → 样式链"解析。检查器要用它判断标题
+        # 有没有设「与下段同页 / 段中不分页」。
+        for tag, key in (("keepNext", "keep_next"),
+                         ("keepLines", "keep_lines")):
+            v = _bool_prop(ppr, tag)
+            src_name = "para"
+            if v is None:
+                v = _from_styles(
+                    styles, chain_id,
+                    lambda el, t=tag: _bool_prop(el.find(f"{W}pPr"), t))
+                src_name = "style"
+            pformat[key] = bool(v)
+            psrc[key] = src_name if v is not None else "default"
 
         para = Para(index=i, element=el, text=text, style_id=style_id,
                     style_name=style_name, outline_level=ol, in_table=in_table,
                     in_sdt=in_sdt, section=section_idx, has_field=has_field,
-                    pformat=pformat)
+                    pformat=pformat, format_src=psrc)
         paragraphs.append(para)
         if not in_table and not in_sdt:
             body_paragraphs.append(para)
@@ -538,6 +630,8 @@ def load(path):
         pgsz = s.find(f"{W}pgSz")
         pw = pgsz.get(f"{W}w") if pgsz is not None else None
         ph = pgsz.get(f"{W}h") if pgsz is not None else None
+        hd = pgmar.get(f"{W}header") if pgmar is not None else None
+        ft = pgmar.get(f"{W}footer") if pgmar is not None else None
         pn = s.find(f"{W}pgNumType")
         fp = s.find(f"{W}footnotePr")
         nf = fp.find(f"{W}numFmt") if fp is not None else None
@@ -547,6 +641,8 @@ def load(path):
             page_w_cm=_tw_cm(int(pw)) if pw else None,
             page_h_cm=_tw_cm(int(ph)) if ph else None,
             margins_cm=m,
+            header_margin_cm=_tw_cm(int(hd)) if hd else None,
+            footer_margin_cm=_tw_cm(int(ft)) if ft else None,
             n_header_refs=len(s.findall(f"{W}headerReference")),
             n_footer_refs=len(s.findall(f"{W}footerReference")),
             pg_num_fmt=pn.get(f"{W}fmt") if pn is not None else None,

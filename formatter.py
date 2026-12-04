@@ -30,7 +30,7 @@ from pathlib import Path
 
 from lxml import etree
 
-from classifier import classify
+from classifier import classify, cover_kind
 from check_docx import SKIP_FIX_KEYS, cli_guard, missing_sections
 from docmodel import (TWIPS_PER_CM, has_drawing, has_inline_drawing,
                       load, stage)
@@ -182,9 +182,13 @@ def plan_numbering(doc, rows, rules, notes):
     plan = {}
     for sec in doc.sections:
         if fm <= sec.index < body:
-            plan[sec.index] = (fmt_of(front, "upperRoman"), start_of(front))
+            # 只有前置部分的第一节重新从 1 开始，后面的节沿用编号。
+            start = start_of(front) if sec.index == fm else None
+            plan[sec.index] = (fmt_of(front, "upperRoman"), start)
         elif sec.index >= body:
-            plan[sec.index] = (fmt_of(body_cfg, "decimal"), start_of(body_cfg))
+            # 正文同理：只在绪论那一节从 1 开始，后面各章接着编。
+            start = start_of(body_cfg) if sec.index == body else None
+            plan[sec.index] = (fmt_of(body_cfg, "decimal"), start)
     return plan
 
 
@@ -209,17 +213,22 @@ def fix_numbering(doc, rows, rules, changes, notes):
             sec.element.insert(idx, pn)
 
         old_fmt, old_start = pn.get(f"{W}fmt"), pn.get(f"{W}start")
-        if old_fmt == fmt and old_start == start:
+        if old_fmt == fmt and (old_start or None) == (start or None):
             continue
 
         def desc(f, s):
             return (NUMFMT_CN.get(f, f or "默认")
-                    + (f"，起始 {s}" if s else "，未设起始"))
+                    + (f"，起始 {s}" if s else "，接着上一节编号"))
 
         changes.append(Change(sec.index, "页码格式",
                               desc(old_fmt, old_start), desc(fmt, start)))
         pn.set(f"{W}fmt", fmt)
-        pn.set(f"{W}start", start)
+        if start is None:
+            # 不写 start 就是沿用上一节的编号，这正是"每章页脚从 1 重来"
+            # 的修法：只让第一节写 start，后面的节把这个属性去掉。
+            pn.attrib.pop(f"{W}start", None)
+        else:
+            pn.set(f"{W}start", start)
 
 
 # --------------------------------------------------------------------------
@@ -233,6 +242,255 @@ def fix_numbering(doc, rows, rules, changes, notes):
 # 只清我们管的这几项——加粗、斜体、上下标等有语义的格式一律不动。
 PPR_STRIP = ("spacing", "ind", "jc", "outlineLvl")
 RPR_STRIP = ("sz", "szCs", "rFonts")
+
+HEADING_KEYS = {"heading1", "heading2", "heading3", "heading4"}
+
+
+def _set_keep_next(el):
+    """给段落补「与下段同页」。返回是否真的改了。"""
+    ppr = el.find(f"{W}pPr")
+    if ppr is None:
+        ppr = el.makeelement(f"{W}pPr", {})
+        el.insert(0, ppr)
+    node = ppr.find(f"{W}keepNext")
+    if node is None:
+        node = ppr.makeelement(f"{W}keepNext", {})
+        idx = 1 if ppr.find(f"{W}pStyle") is not None else 0
+        ppr.insert(idx, node)
+        return True
+    if node.get(f"{W}val") in ("0", "false"):
+        node.set(f"{W}val", "1")
+        return True
+    return False
+
+
+def _bridge_heading_gaps(rows, stat):
+    """标题和后面的图/表之间隔着空段时，把空段也设成「与下段同页」。
+
+    Word 的 keepNext 是两两生效的：标题拴住空段、空段不拴图片，
+    标题照样会和图片分到两页（用户实测 1.4 技术路线、4.3.2）。
+    """
+    for i, r in enumerate(rows):
+        if r.key not in HEADING_KEYS:
+            continue
+        j = i + 1
+        while j < len(rows):
+            q = rows[j].para
+            if q.in_table or q.text.strip() or has_drawing(q.element):
+                break
+            if _set_keep_next(q.element):
+                stat["gap_keep"] += 1
+            j += 1
+
+
+def _blank_para(el):
+    """是不是一个真正的空行段落（没有文字、没有图片）。"""
+    if etree.QName(el).localname != "p":
+        return False
+    for node in el.iter():
+        tag = etree.QName(node).localname
+        if tag == "t" and (node.text or "").strip():
+            return False
+        if tag in ("drawing", "pict", "object"):
+            return False
+    return True
+
+
+def _set_ind_attrs(el, chars, pt):
+    """写首行缩进，两个单位都写（WPS 对 0 值的处理见 wordstyles._set_indent）。"""
+    ppr = el.find(f"{W}pPr")
+    if ppr is None:
+        ppr = el.makeelement(f"{W}pPr", {})
+        el.insert(0, ppr)
+    ind = ppr.find(f"{W}ind")
+    if ind is None:
+        ind = ppr.makeelement(f"{W}ind", {})
+        ppr.append(ind)
+    changed = False
+    cv = str(int(round(chars * 100)))
+    tv = str(int(round(pt * 20)))
+    if ind.get(f"{W}firstLineChars") != cv:
+        ind.set(f"{W}firstLineChars", cv)
+        changed = True
+    if ind.get(f"{W}firstLine") != tv:
+        ind.set(f"{W}firstLine", tv)
+        changed = True
+    return changed
+
+
+def _set_run_size(el, pt):
+    """把段落里所有 run 的字号设成 pt（封面作者信息用）。"""
+    changed = False
+    val = str(int(round(pt * 2)))
+    for r in el.findall(f"{W}r"):
+        rpr = r.find(f"{W}rPr")
+        if rpr is None:
+            rpr = r.makeelement(f"{W}rPr", {})
+            r.insert(0, rpr)
+        for tag in ("sz", "szCs"):
+            node = rpr.find(f"{W}{tag}")
+            if node is None:
+                node = rpr.makeelement(f"{W}{tag}", {})
+                rpr.append(node)
+            if node.get(f"{W}val") != val:
+                node.set(f"{W}val", val)
+                changed = True
+    return changed
+
+
+def fix_cover_indents(rows, rules, changes):
+    """修封面/声明页的首行缩进，并把封面作者信息改成规范字号。
+
+    封面不套样式（版式各人不同），但分类号、居中标题、声明页标题应为 0，
+    作者信息应为 6 字符；作者信息的字号规范是四号（14 磅）。
+    只动首行缩进和字号，不动字体和左右缩进。
+    """
+    rule = ((rules.get("styles") or {}).get("cover_fields") or {})
+    target_size = float(rule.get("size_pt") or 14.0)
+    n = 0
+    n_font = 0
+    in_decl = False
+    for r in rows:
+        if r.key != "cover":
+            in_decl = False
+            continue
+        p = r.para
+        kind = cover_kind(p)
+        if kind == "decl_title":
+            if _set_ind_attrs(p.element, 0.0, 0.0):
+                n += 1
+            in_decl = True
+            continue
+        # 声明页正文：首行 2 字符（模板是 28 磅 / 14 磅）。签名和日期行不动。
+        if in_decl and kind is None and p.text.strip():
+            t = "".join(p.text.split())
+            if t.startswith(("作者签名", "导师签名", "年")) or "签名：" in t:
+                continue
+            size = p.size_pt or 12.0
+            if _set_ind_attrs(p.element, 2.0, 2.0 * size):
+                n += 1
+            continue
+        if kind is None:
+            continue
+        if kind == "field":
+            if _set_ind_attrs(p.element, 6.0, 6.0 * target_size):
+                n += 1
+            if _set_run_size(p.element, target_size):
+                n_font += 1
+        elif kind in ("label", "field_label", "center"):
+            if _set_ind_attrs(p.element, 0.0, 0.0):
+                n += 1
+    if n:
+        changes.append(Change(None, "封面缩进", "有首行缩进",
+                              "已按规范清零或改为 6 字符"))
+    if n_font:
+        changes.append(Change(None, "封面字体", "字号不符",
+                              f"作者信息改为四号（{target_size:g} 磅）"))
+
+
+def fix_blank_lines(rows, rules, changes):
+    """按规则在标题后 / 关键词前补空行。
+
+    规范写的是“标题下方空一行空白行”“关键词上方空一行”，学校模板里也是
+    一个空段落。紧邻已经是空段就不重复补。
+    """
+    n_after = n_before = 0
+    for r in rows:
+        rule = (rules.get("styles") or {}).get(r.key) or {}
+        el = r.para.element
+        if rule.get("blank_line_after"):
+            nxt = el.getnext()
+            if not (nxt is not None and _blank_para(nxt)):
+                el.addnext(el.makeelement(f"{W}p", {}))
+                n_after += 1
+        if rule.get("blank_line_before"):
+            prev = el.getprevious()
+            if not (prev is not None and _blank_para(prev)):
+                el.addprevious(el.makeelement(f"{W}p", {}))
+                n_before += 1
+    if n_after:
+        changes.append(Change(None, "空行", "无", f"标题后补 {n_after} 个空行"))
+    if n_before:
+        changes.append(Change(None, "空行", "无", f"关键词前补 {n_before} 个空行"))
+
+
+FIG_GROUP_KEYS = {"figure_caption", "figure_note", "table_caption", "table_note"}
+
+
+def _bridge_figure_groups(rows, stat):
+    """图片/图题/表题之间补「与下段同页」。
+
+    用户实测：图片和下面的图题分到了两页。Word 只会看相邻两段，
+    图片段不设 keepNext，图题就会被分页带走。
+    """
+    def mark_until(i, end):
+        changed = False
+        for k in range(i, end):
+            if _set_keep_next(rows[k].para.element):
+                changed = True
+        return changed
+
+    def next_content(i):
+        j, steps = i + 1, 0
+        while j < len(rows) and steps < 4:
+            q = rows[j].para
+            if q.in_table or q.text.strip() or has_drawing(q.element):
+                return j
+            j += 1
+            steps += 1
+        return None
+
+    for i, r in enumerate(rows):
+        p = r.para
+        if p.in_table or r.key in ("cover", "table_content"):
+            continue
+
+        if has_drawing(p.element):
+            j = next_content(i)
+            if j is not None and rows[j].key == "figure_caption":
+                if mark_until(i, j + 1):
+                    stat["fig_keep"] += 1
+                continue
+
+        if r.key in FIG_GROUP_KEYS:
+            j = next_content(i)
+            if j is not None and rows[j].key in FIG_GROUP_KEYS:
+                if mark_until(i, j):
+                    stat["fig_keep"] += 1
+
+        if r.key == "table_caption":
+            nxt = p.element.getnext()
+            blanks = []
+            while nxt is not None and etree.QName(nxt).localname == "p":
+                if ("".join(x.text or "" for x in nxt.iter(f"{W}t")).strip()
+                        or nxt.findall(f".//{W}drawing")):
+                    break
+                blanks.append(nxt)
+                nxt = nxt.getnext()
+            if nxt is not None and etree.QName(nxt).localname == "tbl":
+                changed = _set_keep_next(p.element)
+                for b in blanks:
+                    changed = _set_keep_next(b) or changed
+                if changed:
+                    stat["fig_keep"] += 1
+
+
+def _clear_keep_off(el):
+    """清掉标题段上手工关掉的「与下段同页 / 段中不分页」。
+
+    样式里已经补了这两项，但段落上的 val="0" 会覆盖样式。只在标题段
+    上清，其他类型（如图题）可能有意的 keepNext 不动。
+    """
+    ppr = el.find(f"{W}pPr")
+    if ppr is None:
+        return 0
+    n = 0
+    for tag in ("keepNext", "keepLines"):
+        node = ppr.find(f"{W}{tag}")
+        if node is not None and node.get(f"{W}val") in ("0", "false"):
+            ppr.remove(node)
+            n += 1
+    return n
 
 
 def _strip_conflicting(ppr, pel):
@@ -250,7 +508,24 @@ def _strip_conflicting(ppr, pel):
             continue
         for tag in RPR_STRIP:
             node = rpr.find(f"{W}{tag}")
-            if node is not None:
+            if node is None:
+                continue
+            if tag == "rFonts":
+                # 只清字体名，保留 hint="eastAsia"。它决定“”这类中西文
+                # 共用字符用哪套字形；删了以后引号会按西文字体渲染，
+                # 看起来就像全文引号变成了英文引号（用户实测）。
+                removed = 0
+                for attr in ("ascii", "hAnsi", "eastAsia", "cs",
+                             "asciiTheme", "hAnsiTheme", "eastAsiaTheme",
+                             "cstheme"):
+                    if node.get(f"{W}{attr}") is not None:
+                        node.attrib.pop(f"{W}{attr}", None)
+                        removed += 1
+                if removed:
+                    n += 1
+                if not node.attrib:
+                    rpr.remove(node)
+            else:
                 rpr.remove(node)
                 n += 1
         if len(rpr) == 0:
@@ -299,7 +574,8 @@ def apply_paragraph_styles(doc, rows, rules, style_map, changes, notes):
       - 目录条目：由 TOC 域生成，改了会被覆盖
     """
     stat = {"styled": 0, "stripped": 0, "skip_field": 0, "skip_toc": 0,
-            "same": 0, "skip_image": 0, "unclipped": 0}
+            "same": 0, "skip_image": 0, "unclipped": 0, "keep_off": 0,
+            "gap_keep": 0, "fig_keep": 0}
 
     for r in rows:
         key = r.key
@@ -350,6 +626,11 @@ def apply_paragraph_styles(doc, rows, rules, style_map, changes, notes):
         if removed:
             stat["stripped"] += 1
 
+        if key in HEADING_KEYS:
+            n_keep = _clear_keep_off(el)
+            if n_keep:
+                stat["keep_off"] += 1
+
         # 行距护栏：这一段有嵌入型图片，而它要套的样式给的是固定行距——
         # 固定行距会把图裁掉，所以在这一段上用直接格式钉成单倍。
         # 只在这种情况下动手，别的图片段落不多写一个字（免得幂等性破功）。
@@ -370,6 +651,9 @@ def apply_paragraph_styles(doc, rows, rules, style_map, changes, notes):
     if stat["unclipped"]:
         notes.append(f"{stat['unclipped']} 段里有嵌入型图片，行距已钉成单倍"
                      "（固定行距会把嵌入型图片裁掉）")
+    if stat["keep_off"]:
+        notes.append(f"{stat['keep_off']} 段标题手工关掉了"
+                     "「与下段同页 / 段中不分页」，已恢复")
     notes.append(f"跳过（目录条目，由 TOC 域生成）：{stat['skip_toc']} 段")
     return stat
 
@@ -404,6 +688,16 @@ def apply(input_path, rules, output_path=None, dry_run=False, on_stage=None):
     stage(on_stage, "正在把段落指到样式…", 5, total)
     stat = apply_paragraph_styles(doc, rows, rules, style_map,
                                   changes, notes)
+    _bridge_heading_gaps(rows, stat)
+    _bridge_figure_groups(rows, stat)
+    if stat["gap_keep"]:
+        notes.append(f"{stat['gap_keep']} 个空段补了「与下段同页」，"
+                     "避免标题和紧随其后的图/表被分到两页")
+    if stat["fig_keep"]:
+        notes.append(f"{stat['fig_keep']} 处图片/图题/表题补了「与下段同页」，"
+                     "避免图片和图题、或图题和图注被分到两页")
+    fix_blank_lines(rows, rules, changes)
+    fix_cover_indents(rows, rules, changes)
 
     # 缺章节目录在缺摘要、缺参考文献的稿子上排版时，改动清单看着一切正常，
     # 用户会以为文档没问题。结构化放进 stat，界面才能单独醒目地提示。

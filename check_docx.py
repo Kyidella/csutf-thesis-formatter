@@ -16,8 +16,8 @@ from collections import Counter
 import yaml
 from lxml import etree
 
-from classifier import NUM_PATTERNS, classify
-from docmodel import has_drawing, load, stage
+from classifier import NUM_PATTERNS, classify, cover_kind
+from docmodel import W, has_drawing, has_inline_drawing, load, stage
 from textfix import caption_gap_pos, punct_fixes
 
 
@@ -90,12 +90,18 @@ class Report:
     def __init__(self):
         self.items = []
 
-    def add(self, level, category, msg, loc="", key=None, ok=None, total=None):
+    def add(self, level, category, msg, loc="", key=None, ok=None, total=None,
+            skip_fix=False, group="format"):
         self.items.append({"level": level, "category": category, "msg": msg,
-                           "loc": loc, "key": key, "ok": ok, "total": total})
+                           "loc": loc, "key": key, "ok": ok, "total": total,
+                           "skip_fix": skip_fix, "group": group})
 
-    def count(self, level):
-        return sum(1 for i in self.items if i["level"] == level)
+    def count(self, level, group=None):
+        return sum(1 for i in self.items if i["level"] == level
+                   and (group is None or i.get("group") == group))
+
+    def content_count(self):
+        return sum(1 for i in self.items if i.get("group") == "content")
 
     def priority(self):
         """挑出最值得先看的条目。
@@ -108,6 +114,8 @@ class Report:
         """
         out = []
         for i in self.items:
+            if i.get("group") == "content":
+                continue        # 内容/结构要求在单独一栏，不混进格式重点区
             if i["level"] == "error":
                 out.append(i)
             elif i["level"] == "warn" and i.get("ok") == 0:
@@ -138,6 +146,7 @@ FIX_KIND = {
     "页边距": "文档级",
     "页面尺寸": "文档级",
     "页码": "文档级",
+    "页眉页脚": "文档级",
     # 改 word/styles.xml 与段落的 pStyle
     "字号": "样式级",
     "中文字体": "样式级",
@@ -148,6 +157,10 @@ FIX_KIND = {
     "首行缩进": "样式级",
     "左缩进": "样式级",
     "对齐": "样式级",
+    # 改样式里的 keepNext / keepLines（规范未明写，老师的常见要求）
+    "跨页保护": "样式级",
+    "封面缩进": "样式级",
+    "封面字体": "样式级",
     # 改 w:t 里的字
     "图题格式": "文本级",
     "表题格式": "文本级",
@@ -162,6 +175,29 @@ FIX_KIND = {
     "编号顺序": None,
     "关键词": None,
     "字数": None,
+    # 表格跨页：涉及“哪一行算表头”，不替用户判断，只给位置和提示
+    "表格跨页": None,
+    # 图注跨页：用户明确要求只提示，手动在 WPS 里改
+    "图注跨页": None,
+    # 声明页与图表题注：内容/版式问题，不自动改
+    "原创性声明": None,
+    "图表缺题注": None,
+    # 内容/结构类检查：只报告，不改
+    "标题序号": None,
+    "关键词格式": None,
+    "参考文献格式": None,
+    "分页": None,
+    "图片表格格式": None,
+    "题注格式": None,
+    "标题字距": None,
+    "摘要字数": None,
+    "结论字数": None,
+    "正文字数": None,
+    "参考文献数量": None,
+    "外文文献占比": None,
+    "目录层级": None,
+    # 说明性条目：告诉用户"有几处没能判定"，不是格式问题本身
+    "可读性": None,
 }
 
 
@@ -179,25 +215,29 @@ MANUAL_LABEL = "建议手动修改"
 SKIP_FIX_KEYS = {"toc_entry_front", "toc_entry_1", "toc_entry_2", "toc_entry_3"}
 
 
-def fix_kind(category, key=None):
+def fix_kind(category, key=None, skip_fix=False):
     """内部层次（文档级/样式级/文本级），给悬停提示用；不自动修返回 None。
 
     key 是该条问题对应的规则键（如 toc_entry_2）。同一个分类落在不同章节上，
     能不能自动修未必一样，所以要看键，不能只看分类。
+
+    skip_fix：这一条涉及的段落里有含引用域/工具会跳过的段，格式化器
+    动不了它，必须按“建议手动修改”显示，不能承诺自动排。
     """
-    if key in SKIP_FIX_KEYS:
+    if skip_fix or key in SKIP_FIX_KEYS:
         return None
     return FIX_KIND.get(category)
 
 
-def fix_hint(category, key=None):
+def fix_hint(category, key=None, skip_fix=False):
     """报告里那条问题后面跟的标记。
 
     给用户看的只有两种说法：工具会不会自己处理。
     FIX_KIND 里那个"文档级/样式级/文本级"是内部实现分层，对用户没意义，
     所以只放进界面的悬停提示（见 fix_kind），不印在报告上。
     """
-    return f"　`{FIXABLE_LABEL}`" if fix_kind(category, key) else f"　`{MANUAL_LABEL}`"
+    return (f"　`{FIXABLE_LABEL}`"
+            if fix_kind(category, key, skip_fix) else f"　`{MANUAL_LABEL}`")
 
 
 def para_loc(p, n=28):
@@ -216,7 +256,24 @@ def _show(kind, val):
     return {"lines": f"{val}行", "pt": f"{val}磅"}.get(kind, str(val))
 
 
-def check_dist(rep, tag, desc, dist, want, fmt, loc, level="warn", key=None):
+def _src_text(src):
+    """把"不符的那些段，格式值是从哪层来的"翻成人话。
+
+    同一段字号不对，如果值写在 run 上，说明有人手工改过；
+    如果来自样式链，说明样式定义本身有问题。修法完全不同，
+    所以报告要能把这两种情况区分开。
+    """
+    if not src:
+        return ""
+    names = {"run": "直接格式", "style": "样式", "theme": "主题字体",
+             "default": "文档默认", "para": "段落直接设置", None: "未解析"}
+    parts = [f"{names.get(k, k)} {n} 段"
+             for k, n in sorted(src.items(), key=lambda x: -x[1])]
+    return "；来源：" + "、".join(parts)
+
+
+def check_dist(rep, tag, desc, dist, want, fmt, loc, level="warn", key=None,
+               src=None, skip_fix=False):
     """按『分布』而非单个代表值比对：符合多少段、不符多少段。"""
     if not dist:
         return
@@ -227,8 +284,9 @@ def check_dist(rep, tag, desc, dist, want, fmt, loc, level="warn", key=None):
     detail = "，".join(f"{fmt(v)}×{n}"
                       for v, n in sorted(bad.items(), key=lambda x: -x[1])[:4])
     rep.add(level, tag, f"{desc}：规范要求 {fmt(want)}；符合 {ok} 段，"
-                        f"不符 {sum(bad.values())} 段（{detail}）", loc,
-            key=key, ok=ok, total=sum(dist.values()))
+                        f"不符 {sum(bad.values())} 段（{detail}）"
+                        + _src_text(src), loc,
+            key=key, ok=ok, total=sum(dist.values()), skip_fix=skip_fix)
 
 
 def expect_line_spacing(rule):
@@ -266,6 +324,20 @@ def check_page(doc, rules, rep):
            if s.page_w_cm and abs(s.page_w_cm * 10 - w) > 1]
     if off:
         rep.add("error", "页面尺寸", f"节 {off} 非 A4（{w}×{h}mm）", loc=str(off))
+
+    for label, key, attr in (("页眉", "header_margin_cm", "header_margin_cm"),
+                             ("页脚", "footer_margin_cm", "footer_margin_cm")):
+        want = rules["page"].get(key)
+        if want is None:
+            continue
+        bad = [s.index for s in doc.sections
+               if getattr(s, attr) is None
+               or abs(getattr(s, attr) - float(want)) > 0.01]
+        if bad:
+            rep.add("warn", "页眉页脚",
+                    f"{len(bad)}/{len(doc.sections)} 个节的{label}边距不符"
+                    f"（规范 {want}cm）",
+                    loc=f"节 {bad}")
 
 
 NUMFMT_CN = {
@@ -372,6 +444,289 @@ def check_merged_headings(rows, rep):
             loc=where + (" 等" if len(bad) > 4 else ""))
 
 
+def _table_anchor(tbl):
+    """给表格找个能在 WPS 里搜到的位置：优先中文表题，其次英文表题，
+    再次紧邻的上一段文字，最后首行首格。"""
+    prev = tbl.getprevious()
+    near, en = [], None
+    steps = 0
+    while prev is not None and steps < 4:
+        if etree.QName(prev).localname != "p":
+            break
+        txt = " ".join(
+            "".join(t.text or "" for t in prev.iter(f"{W}t")).split())
+        if txt:
+            if PAT_TAB.match(txt):
+                return txt            # 中文表题最理想
+            if PAT_TAB_EN.match(txt):
+                en = en or txt        # 英文表题先记着，中文可能还在上一段
+            else:
+                near.append(txt)
+        prev = prev.getprevious()
+        steps += 1
+    if en:
+        return en
+    if near:
+        return near[0]
+    tr = tbl.find(f"{W}tr")
+    tc = tr.find(f"{W}tc") if tr is not None else None
+    if tc is not None:
+        return " ".join("".join(t.text or "" for t in tc.iter(f"{W}t")).split())
+    return ""
+
+
+def check_pagination(doc, rows, rules, rep):
+    """跨页相关的结构检查。
+
+    docx 里没有“第几页”，自动分页要渲染后才知道。这里查的是可控的结构属性：
+    标题有没有设「与下段同页 / 段中不分页」，表格行有没有禁止跨页断行、
+    首行有没有设重复表头。缺了这些，跨页时就会出问题。
+    """
+    guard = rules.get("pagination_guard") or {}
+    if guard.get("heading_keep", True):
+        per = {}
+        for r in rows:
+            if r.key not in ("heading1", "heading2", "heading3", "heading4"):
+                continue
+            p = r.para
+            if not p.text.strip():
+                continue
+            rec = per.setdefault(r.key, {"n": 0, "ok": 0, "first": p})
+            rec["n"] += 1
+            if p.pformat.get("keep_next") and p.pformat.get("keep_lines"):
+                rec["ok"] += 1
+        for key in ("heading1", "heading2", "heading3", "heading4"):
+            rec = per.get(key)
+            if not rec or rec["ok"] == rec["n"]:
+                continue
+            desc = (rules.get("styles", {}).get(key) or {}).get("desc", key)
+            rep.add("warn", "跨页保护",
+                    f"{desc}：{rec['n']} 段里有 {rec['n'] - rec['ok']} 段没设"
+                    "「与下段同页 + 段中不分页」，可能被排到页底、和下文分开"
+                    "（规范未明写，老师通常会要求；自动排版会补上）",
+                    loc=f"首个：{para_loc(rec['first'])}", key=key,
+                    ok=rec["ok"], total=rec["n"])
+
+    # 图题、图注、表题、表注通常是一组。段与段之间没设「与下段同页」，
+    # 分页时就会从中间断开（用户实测：图注和图题分到了两页）。
+    # 长图注自己也需要「段中不分页」，否则会被切成两半。
+    # 两项合并成一条提示，避免每张图报三四条。
+    fig_keys = {"figure_caption", "figure_note", "table_caption", "table_note"}
+    run = []
+
+    def flush_fig_run(items):
+        if not items:
+            return
+        missing_next = sum(
+            1 for a, b in zip(items, items[1:])
+            if not a.para.pformat.get("keep_next")) if len(items) > 1 else 0
+        # 短注释（如“注：标记*的为定量离子”）不可能跨页，不报。
+        notes = [r for r in items
+                 if r.key in ("figure_note", "table_note")
+                 and (len(r.para.text.strip()) >= 30
+                      or "；" in r.para.text or ";" in r.para.text)]
+        missing_lines = [r for r in notes
+                         if not r.para.pformat.get("keep_lines")]
+        if not missing_next and not missing_lines:
+            return
+        parts = []
+        if missing_next:
+            parts.append(f"{missing_next} 处没设「与下段同页」")
+        if missing_lines:
+            parts.append(f"{len(missing_lines)} 段图注/表注没设「段中不分页」")
+        rep.add("info", "图注跨页",
+                "这组图题/图注有 " + "、".join(parts) +
+                "，跨页时可能被拆开。在 WPS 里选中前一段勾「与下段同页」，"
+                "图注再勾「段中不分页」。",
+                loc=para_loc(items[0].para))
+
+    for r in rows:
+        if r.key in fig_keys and r.para.text.strip():
+            run.append(r)
+        else:
+            flush_fig_run(run)
+            run = []
+    flush_fig_run(run)
+
+    if doc.root is None:
+        return
+    para_key = {r.para.element: r.key for r in rows}
+    for idx, tbl in enumerate(doc.root.iter(f"{W}tbl"), 1):
+        trs = tbl.findall(f"{W}tr")
+        if not trs:
+            continue
+        # 封面信息表不参与：它不会跨页，报了只是噪声。
+        keys = [para_key.get(p) for p in tbl.iter(f"{W}p")]
+        keys = [k for k in keys if k]
+        if keys and sum(1 for k in keys if k == "cover") >= len(keys) / 2:
+            continue
+        no_split = sum(1 for tr in trs
+                       if tr.find(f"{W}trPr/{W}cantSplit") is not None)
+        header = trs[0].find(f"{W}trPr/{W}tblHeader") is not None
+        problems = []
+        if no_split < len(trs):
+            problems.append(f"{len(trs) - no_split} 行没禁止跨页断行，"
+                            "跨页时一行可能被切成两半")
+        if not header:
+            problems.append("首行没设「重复标题行」，跨页后下一页不会重复表头")
+        if not problems:
+            continue
+        anchor = _table_anchor(tbl)
+        loc = f"表格{idx}" + (f"（{anchor[:28]}）" if anchor else "")
+        rep.add("warn", "表格跨页",
+                "；".join(problems) + "。规范要求续表重复表头，"
+                "请在 WPS 的表格属性里手动设置。", loc=loc)
+
+
+def check_missing_captions(doc, rows, rep):
+    """表格/图片有没有题注。工具只报告，不替作者编号写题名。"""
+    if doc.root is None:
+        return
+
+    para_key = {r.para.element: r.key for r in rows}
+    for idx, tbl in enumerate(doc.root.iter(f"{W}tbl"), 1):
+        trs = tbl.findall(f"{W}tr")
+        if not trs:
+            continue
+        keys = [para_key.get(p) for p in tbl.iter(f"{W}p")]
+        keys = [k for k in keys if k]
+        if keys and sum(1 for k in keys if k == "cover") >= len(keys) / 2:
+            continue
+        prev = tbl.getprevious()
+        cap = None
+        for _ in range(4):
+            if prev is None or etree.QName(prev).localname != "p":
+                break
+            t = " ".join(
+                "".join(x.text or "" for x in prev.iter(f"{W}t")).split())
+            if t:
+                cap = t
+                break
+            prev = prev.getprevious()
+        anchor = _table_anchor(tbl)
+        loc = f"表格{idx}" + (f"（{anchor[:28]}）" if anchor else "")
+        if cap is None or not (PAT_TAB.match(cap) or PAT_TAB_EN.match(cap)):
+            rep.add("warn", "图表缺题注",
+                    "表格没有题注（规范要求“表N.N 表名”放在表格上方）",
+                    loc=loc)
+        elif not PAT_TAB.match(cap):
+            rep.add("warn", "图表缺题注",
+                    f"表格只有英文题注（{cap[:28]}），缺中文表题“表N.N 表名”",
+                    loc=loc)
+
+    for i, r in enumerate(rows):
+        p = r.para
+        if r.key in ("cover", "table_content") or p.in_table:
+            continue
+        if not has_drawing(p.element):
+            continue
+        t = p.text.strip()
+        if t and (PAT_FIG.match(t) or PAT_FIG_EN.match(t)):
+            continue
+        ok = False
+        for q in rows[i + 1:i + 4]:
+            if q.para.text.strip():
+                ok = q.key == "figure_caption"
+                break
+        if not ok:
+            rep.add("warn", "图表缺题注",
+                    "图片缺少题注（规范要求“图N.N 图名”放在图片下方）",
+                    loc=para_loc(p))
+
+
+def check_image_table_layout(doc, rows, rep):
+    not_inline, not_center = [], []
+    for r in rows:
+        p = r.para
+        if r.key in ("cover", "table_content") or p.in_table:
+            continue
+        if not has_drawing(p.element):
+            continue
+        if not has_inline_drawing(p.element):
+            not_inline.append(p)
+        if (p.align or "") != "center":
+            not_center.append(p)
+    if not_inline:
+        rep.add("warn", "图片表格格式",
+                f"{len(not_inline)} 张图片不是嵌入式插入"
+                "（规范要求嵌入式，环绕型不受行高控制）",
+                loc=para_loc(not_inline[0]))
+    if not_center:
+        rep.add("warn", "图片表格格式",
+                f"{len(not_center)} 张图片未居中",
+                loc=para_loc(not_center[0]))
+
+    if doc.root is None:
+        return
+    para_key = {r.para.element: r.key for r in rows}
+    bad = []
+    for idx, tbl in enumerate(doc.root.iter(f"{W}tbl"), 1):
+        trs = tbl.findall(f"{W}tr")
+        if not trs:
+            continue
+        keys = [para_key.get(p) for p in tbl.iter(f"{W}p")]
+        keys = [k for k in keys if k]
+        if keys and sum(1 for k in keys if k == "cover") >= len(keys) / 2:
+            continue
+        jc = tbl.find(f"{W}tblPr/{W}jc")
+        if jc is None or jc.get(f"{W}val") != "center":
+            bad.append((idx, tbl))
+    if bad:
+        idx, tbl = bad[0]
+        anchor = _table_anchor(tbl)
+        loc = f"表格{idx}" + (f"（{anchor[:28]}）" if anchor else "")
+        rep.add("warn", "图片表格格式",
+                f"{len(bad)} 张表格未居中（规范要求表格居中对齐）", loc=loc)
+
+
+PUNCT_NAME = re.compile(r"[，。；：、！？]")
+
+
+def check_caption_punct(rows, rep):
+    bad = []
+    for r in rows:
+        if r.key not in ("figure_caption", "table_caption"):
+            continue
+        t = r.para.text.strip()
+        pat = PAT_FIG if r.key == "figure_caption" else PAT_TAB
+        m = pat.match(t)
+        if not m:
+            continue
+        name = t[m.end():].strip()
+        if name and (PUNCT_NAME.search(name)
+                     or name[-1] in "。.，,；;：:！!？?"):
+            bad.append(r.para)
+    if bad:
+        rep.add("warn", "题注格式",
+                f"{len(bad)} 个中文图题/表题的图名含标点或末尾带标点"
+                "（规范要求图名中不用标点、末尾不加标点）",
+                loc=para_loc(bad[0]))
+
+
+def check_title_gap(rows, rules, rep):
+    styles = rules.get("styles") or {}
+    for key, label in (("abstract_title", "摘要"),
+                       ("toc_title", "目录"),
+                       ("ack_title", "致谢")):
+        want = int((styles.get(key) or {}).get("character_gap") or 0)
+        if not want:
+            continue
+        for r in rows:
+            if r.key != key:
+                continue
+            raw = r.para.text.strip()
+            if "".join(raw.split()) != label:
+                continue
+            inner = raw[1:-1]
+            n = max((len(m.group(0)) for m in re.finditer(r"\s+", inner)),
+                    default=0)
+            if n != want:
+                rep.add("warn", "标题字距",
+                        f"“{label}”两字之间应空 {want} 格，实际 {n} 格",
+                        loc=para_loc(r.para), key=key)
+            break
+
+
 def check_numbering(rows, rep):
     figs, tabs = [], []
     seq = [r.para for r in rows]
@@ -428,6 +783,107 @@ def check_numbering(rows, rep):
 
 
 # --------------------------------------------------------------------------
+# 封面与声明页
+# --------------------------------------------------------------------------
+def check_cover(doc, rows, rules, rep):
+    """封面不套样式，但缩进有明确规范：分类号/标题/声明页标题为 0，
+    作者信息为 6 字符。声明页标题另由 check_declaration 查。"""
+    bad = {}
+    font_bad = []
+    want_size = ((rules.get("styles") or {}).get("cover_fields")
+                 or {}).get("size_pt")
+    for r in rows:
+        if r.key != "cover":
+            continue
+        p = r.para
+        kind = cover_kind(p)
+        if kind is None or kind == "decl_title":
+            continue
+        chars = p.pformat.get("first_line_chars")
+        pt = p.pformat.get("first_line_pt")
+        if kind == "field":
+            eff = max(chars or 0,
+                      (pt / p.size_pt) if (pt and p.size_pt) else 0)
+            if abs(eff - 6.0) > 0.1:
+                bad.setdefault(kind, []).append((p, f"{eff:g} 字符"))
+            if (want_size and p.size_pt
+                    and abs(p.size_pt - float(want_size)) > 0.01):
+                font_bad.append((p, p.size_pt))
+        elif (chars or 0) > 0.01 or (pt or 0) > 0.01:
+            got = f"{chars:g} 字符" if chars else f"{pt:g} 磅"
+            bad.setdefault(kind, []).append((p, got))
+
+    if font_bad:
+        p0, got = font_bad[0]
+        rep.add("warn", "封面字体",
+                f"封面作者信息：字号应为 {want_size:g} 磅，实际 {got:g} 磅",
+                loc=para_loc(p0), ok=0, total=len(font_bad))
+
+    labels = {"label": "分类号/学校代号", "center": "居中标题或英文信息",
+              "field": "作者信息", "field_label": "作者信息标签"}
+    for kind, items in bad.items():
+        p0, got = items[0]
+        if kind == "field":
+            msg = f"封面{labels[kind]}：规范要求首行缩进 6 字符，实际 {got}"
+        else:
+            msg = f"封面{labels[kind]}：不应有首行缩进，实际 {got}"
+        rep.add("warn", "封面缩进", msg, loc=para_loc(p0),
+                ok=0, total=len(items))
+
+
+def check_declaration(doc, rows, rules, rep):
+    cfg = rules.get("declaration") or {}
+    kws = cfg.get("title_keywords") or ["原创性声明", "版权使用授权书"]
+    found = []
+    for r in rows:
+        t = "".join(r.para.text.split())
+        if t and len(t) <= 20 and any(k in t for k in kws):
+            found.append(r.para)
+
+    if not found:
+        cover = [r for r in rows if r.key == "cover"]
+        if any(has_drawing(r.para.element) for r in cover[-12:]):
+            rep.add("info", "原创性声明",
+                    "封面区检测到图片，原创性声明/授权书可能是扫描页，"
+                    "文字格式无法检查，请对照模板人工确认。")
+        else:
+            rep.add("warn", "缺失章节",
+                    "未检测到「学位论文原创性声明 / 版权使用授权书」")
+        return
+
+    for p in found:
+        problems = []
+        want_align = cfg.get("title_align", "center")
+        if (p.align or "") != want_align:
+            problems.append(f"应{('居中' if want_align == 'center' else want_align)}"
+                            f"（实际 {p.align or '未设置'}）")
+        if cfg.get("title_font_cn") and p.font_cn != cfg["title_font_cn"]:
+            problems.append(
+                f"中文字体应为 {cfg['title_font_cn']}，实际 {p.font_cn or '未解析'}")
+        if (cfg.get("title_size_pt") and p.size_pt
+                and abs(p.size_pt - float(cfg["title_size_pt"])) > 0.01):
+            problems.append(
+                f"字号应为 {cfg['title_size_pt']} 磅，实际 {p.size_pt} 磅")
+        if ((p.pformat.get("first_line_chars") or 0) > 0.01
+                or (p.pformat.get("first_line_pt") or 0) > 0.01):
+            problems.append("有首行缩进，应为 0")
+
+        # 标题后第一段正文的首行缩进（模板是 2 字符）。
+        for q in doc.paragraphs[p.index + 1:p.index + 5]:
+            if not q.text.strip():
+                continue
+            want = float(cfg.get("body_first_line_chars", 2))
+            got = q.size_chars(None)
+            if abs(got - want) > 0.1:
+                problems.append(f"正文首行缩进应为 {want:g} 字符，实际 {got:g}")
+            break
+
+        if problems:
+            rep.add("warn", "原创性声明", "；".join(problems),
+                    loc=para_loc(p))
+
+
+# --------------------------------------------------------------------------
 # 样式
 # --------------------------------------------------------------------------
 def metrics_of(p):
@@ -441,11 +897,13 @@ def metrics_of(p):
     }
 
 
-def check_fmt_match(rule, dist, rep, desc, loc, key=None):
+def check_fmt_match(rule, dist, rep, desc, loc, key=None, skip=None):
+    skip = skip or set()
     if "line_spacing" in rule and dist.get("line_spacing"):
         check_dist(rep, "行距", desc, dist["line_spacing"],
                    expect_line_spacing(rule["line_spacing"]),
-                   lambda v: f"{v[0]} {v[1]}", loc, key=key)
+                   lambda v: f"{v[0]} {v[1]}", loc, key=key,
+                   skip_fix="line_spacing" in skip)
 
     for fld, tag in (("space_before", "段前"), ("space_after", "段后")):
         if fld not in rule or not dist.get(fld):
@@ -457,20 +915,51 @@ def check_fmt_match(rule, dist, rep, desc, loc, key=None):
             rep.add("info", tag, f"{desc}：规范要求 {_show(*want)}，实际以 "
                     f"{_show(*max(got, key=got.get))} 为主（单位不同，请人工确认）", loc)
         else:
-            check_dist(rep, tag, desc, got, want, lambda v: _show(*v), loc, key=key)
+            check_dist(rep, tag, desc, got, want, lambda v: _show(*v), loc,
+                       key=key, skip_fix=fld in skip)
 
     if "indent" in rule:
         w = rule["indent"]
         if w.get("first_line_chars") is not None:
             check_dist(rep, "首行缩进", desc, dist.get("first_line_chars", {}),
-                       float(w["first_line_chars"]), lambda v: f"{v}字符", loc, key=key)
+                       float(w["first_line_chars"]), lambda v: f"{v}字符",
+                       loc, key=key, skip_fix="first_line_chars" in skip)
         if w.get("left_chars") is not None:
             check_dist(rep, "左缩进", desc, dist.get("left_chars", {}),
-                       float(w["left_chars"]), lambda v: f"{v}字符", loc, key=key)
+                       float(w["left_chars"]), lambda v: f"{v}字符",
+                       loc, key=key, skip_fix="left_chars" in skip)
 
     if rule.get("align"):
         check_dist(rep, "对齐", desc, dist.get("align", {}), rule["align"],
-                   lambda v: str(v), loc, key=key)
+                   lambda v: str(v), loc, key=key, skip_fix="align" in skip)
+
+
+def _metric_mismatches(rule, p):
+    """这一段相对规则有哪些格式项不符（只看能逐段判的那几项）。"""
+    out = []
+    if rule.get("line_spacing"):
+        want = expect_line_spacing(rule["line_spacing"])
+        got = p.pformat.get("line_spacing")
+        if got and got != want:
+            out.append("line_spacing")
+    for fld in ("space_before", "space_after"):
+        w = rule.get(fld)
+        got = p.pformat.get(fld)
+        if w and got:
+            want = (("lines", float(w["lines"])) if "lines" in w
+                    else ("pt", float(w["pt"])))
+            if got[0] == want[0] and got[1] != want[1]:
+                out.append(fld)
+    ind = rule.get("indent") or {}
+    if ind.get("first_line_chars") is not None:
+        if abs(p.size_chars(None) - float(ind["first_line_chars"])) > 0.01:
+            out.append("first_line_chars")
+    if ind.get("left_chars") is not None:
+        if abs(p.left_chars() - float(ind["left_chars"])) > 0.01:
+            out.append("left_chars")
+    if rule.get("align") and (p.align or "left") != rule["align"]:
+        out.append("align")
+    return out
 
 
 SKIP_KEYS = {"cover", "table_content", "toc_title"}
@@ -493,37 +982,114 @@ def check_styles(doc, rows, rules, rep):
             # 那就不能用样式规范去要求它——报了也没法改，只是噪声。
             continue
         rec = seen.setdefault(key, {"n": 0, "sizes": {}, "fonts": {}, "fonts_en": {},
-                                    "metrics": {}, "first": p.index,
-                                    "first_para": p})
+                                    "metrics": {}, "bad_src": {}, "conflict": {},
+                                    "field_bad": set(),
+                                    "first": p.index, "first_para": p})
         rec["n"] += 1
+        rule = want[key]
+
+        # 含引用域的段排版器不碰。如果它的不符项只落在这类段上，
+        # 报告必须标“建议手动修改”，不能承诺自动排。
+        if p.has_field:
+            for attr in _metric_mismatches(rule, p):
+                rec["field_bad"].add(attr)
+
+        # 字符值写成 0、但样式链里还继承着非零磅值——这正是标题多出
+        # 首行缩进的形态。必须逐段判，不能只看聚合分布：同一类型里
+        # 可能有一段是直接写了 2 字符，那份磅值和它无关。
+        ind = rule.get("indent") or {}
+        for tag, ckey, pkey in (("首行缩进", "first_line_chars", "first_line_pt"),
+                                ("左缩进", "left_chars", "left_pt")):
+            if ind.get(ckey) != 0:
+                continue
+            if (p.pformat.get(ckey) == 0
+                    and (p.pformat.get(pkey) or 0) > 0.01):
+                rec["conflict"].setdefault(tag, []).append(
+                    (p, p.pformat[pkey]))
         if p.size_pt:
             rec["sizes"][p.size_pt] = rec["sizes"].get(p.size_pt, 0) + 1
+            if (rule.get("size_pt") is not None
+                    and abs(p.size_pt - float(rule["size_pt"])) > 0.01):
+                _bump_src(rec, "size_pt", p.format_src.get("size_pt"))
+                if p.has_field:
+                    rec["field_bad"].add("size_pt")
         if p.font_cn:
             rec["fonts"][p.font_cn] = rec["fonts"].get(p.font_cn, 0) + 1
+            if rule.get("font_cn") and p.font_cn != rule["font_cn"]:
+                _bump_src(rec, "font_cn", p.format_src.get("font_cn"))
+                if p.has_field:
+                    rec["field_bad"].add("font_cn")
         if p.font_ascii:
             rec["fonts_en"][p.font_ascii] = rec["fonts_en"].get(p.font_ascii, 0) + 1
+            if rule.get("font_en") and p.font_ascii != rule["font_en"]:
+                _bump_src(rec, "font_ascii", p.format_src.get("font_ascii"))
+                if p.has_field:
+                    rec["field_bad"].add("font_ascii")
         for k, v in metrics_of(p).items():
             if v is not None:
                 rec["metrics"].setdefault(k, {}).setdefault(v, 0)
                 rec["metrics"][k][v] += 1
 
+    # 规范要求了、但一段都没读出来的属性。这种段不参与比对，
+    # 报告里原先等于没提——"没报"和"没问题"混在一起。
+    unresolved = {}
+    for key, info in seen.items():
+        rule = want[key]
+        for attr, dk in (("size_pt", "sizes"), ("font_cn", "fonts"),
+                         ("font_en", "fonts_en")):
+            if rule.get(attr) is not None and info["n"]:
+                miss = info["n"] - sum(info[dk].values())
+                if miss:
+                    unresolved[attr] = unresolved.get(attr, 0) + miss
+
     for key, info in sorted(seen.items()):
         rule = want[key]
         desc = rule.get("desc", key)
         loc = f"首个：{para_loc(info['first_para'])}"
+        srcs = info.get("bad_src", {})
+        fbad = info.get("field_bad", set())
         if rule.get("size_pt") and info["sizes"]:
             check_dist(rep, "字号", desc, info["sizes"], float(rule["size_pt"]),
-                       lambda v: f"{v}pt", loc, key=key)
+                       lambda v: f"{v}pt", loc, key=key,
+                       src=srcs.get("size_pt"),
+                       skip_fix="size_pt" in fbad)
         if rule.get("font_cn") and info["fonts"]:
             check_dist(rep, "中文字体", desc, info["fonts"], rule["font_cn"],
-                       lambda v: str(v), loc, key=key)
+                       lambda v: str(v), loc, key=key,
+                       src=srcs.get("font_cn"),
+                       skip_fix="font_cn" in fbad)
         # 西文字体单独查：中文正文里的阿拉伯数字、"1.2" 这类编号走的是西文字体，
         # 只查中文字体会漏掉「标题数字显示成宋体」这种很扎眼的问题。
         if rule.get("font_en") and info["fonts_en"]:
             check_dist(rep, "西文字体", desc, info["fonts_en"], rule["font_en"],
-                       lambda v: str(v), loc, key=key)
-        check_fmt_match(rule, info["metrics"], rep, desc, loc, key=key)
+                       lambda v: str(v), loc, key=key,
+                       src=srcs.get("font_ascii"),
+                       skip_fix="font_ascii" in fbad)
+        check_fmt_match(rule, info["metrics"], rep, desc, loc, key=key,
+                        skip=fbad)
+        for tag, lst in info.get("conflict", {}).items():
+            p0, pt = lst[0]
+            rep.add("warn", tag,
+                    f"{desc}：{len(lst)} 段写的是 0 字符，但样式链里还继承着 "
+                    f"{pt} 磅的{tag}，0 字符可能盖不住它（WPS 尤其如此）。"
+                    "在样式里把这一项显式设为 0 更稳妥。",
+                    loc=f"首个：{para_loc(p0)}", key=key,
+                    skip_fix=all(p.has_field for p, _ in lst))
+
+    if unresolved:
+        n = sum(unresolved.values())
+        labels = {"size_pt": "字号", "font_cn": "中文字体", "font_en": "西文字体"}
+        kinds = "、".join(labels[k] for k in sorted(unresolved))
+        rep.add("info", "可读性",
+                f"有 {n} 处格式读取不到（{kinds}），这些段落没有参与比对，"
+                f"不代表它们合规。")
     return seen
+
+
+def _bump_src(rec, attr, src):
+    """记下"不符"的段，这个值是从哪一层算出来的。"""
+    c = rec["bad_src"].setdefault(attr, {})
+    c[src] = c.get(src, 0) + 1
 
 
 # --------------------------------------------------------------------------
@@ -545,11 +1111,282 @@ def check_keywords(doc, rules, rep):
                     loc=t[:40])
 
 
+CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def cjk_len(text):
+    return len(CJK.findall(text))
+
+
 def check_wordcount(doc, rules, rep):
-    total = sum(len(p.text) for p in doc.body_paragraphs)
+    total = cjk_len("\n".join(p.text for p in doc.body_paragraphs))
     lo, hi = rules["word_count"]["thesis_total"]
     tag = "（偏少）" if total < lo else "（偏多）" if total > hi else "（在范围内）"
-    rep.add("info", "字数", f"正文约 {total} 字，规范要求 {lo}～{hi} 字{tag}")
+    lvl = "info" if lo <= total <= hi else "warn"
+    rep.add(lvl, "正文字数",
+            f"正文约 {total} 字（按汉字计），规范要求 {lo}～{hi} 字{tag}",
+            group="content", key="word_count.thesis_total")
+
+
+def check_content_requirements(doc, rows, rules, rep):
+    """字数、文献数量、目录层级这类要求：单独分组，不改内容。"""
+    refs = [r.para for r in rows
+            if r.key == "reference_item" and r.para.text.strip()]
+    cfg = rules.get("reference_count") or {}
+    need = int(cfg.get("min") or 0)
+    nums = set()
+    for p in refs:
+        nums.update(int(m.group(1))
+                    for m in re.finditer(r"\[\s*(\d+)\s*\]", p.text))
+    count = len(nums) if nums else len(refs)
+    if need and count < need:
+        rep.add("warn", "参考文献数量",
+                f"检测到约 {count} 篇，规范要求不少于 {need} 篇"
+                + ("（按 [n] 编号统计）" if nums else ""),
+                loc="参考文献", group="content", key="reference_count.min")
+
+    if refs:
+        foreign = 0
+        for p in refs:
+            cjk = cjk_len(p.text)
+            lat = len(re.findall(r"[A-Za-z]", p.text))
+            if lat >= 20 and cjk <= max(2, lat // 5):
+                foreign += 1
+        ratio = foreign / len(refs)
+        want = float(cfg.get("foreign_min_ratio") or 0)
+        if want and ratio < want:
+            rep.add("warn", "外文文献占比",
+                    f"外文文献约 {ratio:.0%}，规范建议不低于 {want:.0%}。"
+                    "按中英文字符比例估计，中文作者写英文标题的条目可能被算作外文，"
+                    "仅供参考。",
+                    loc="参考文献", group="content",
+                    key="reference_count.foreign_min_ratio")
+
+    wc = rules.get("word_count") or {}
+    target = wc.get("abstract_cn")
+    if target:
+        n = cjk_len("".join(r.para.text for r in rows
+                            if r.key == "abstract_body"))
+        lvl = "warn" if not (target * .8 <= n <= target * 1.2) else "info"
+        rep.add(lvl, "摘要字数", f"中文摘要约 {n} 字，规范要求 {target} 字左右",
+                group="content", key="word_count.abstract_cn")
+
+    target = wc.get("conclusion")
+    if target:
+        start = None
+        for i, r in enumerate(rows):
+            if r.key == "heading1" and "结论" in "".join(r.para.text.split()):
+                start = i
+                break
+        if start is not None:
+            body = []
+            for r in rows[start + 1:]:
+                if r.key in ("heading1", "reference_title",
+                             "appendix_title", "ack_title"):
+                    break
+                if r.key != "heading1":
+                    body.append(r.para.text)
+            n = cjk_len("".join(body))
+            lvl = "warn" if not (target * .8 <= n <= target * 1.2) else "info"
+            rep.add(lvl, "结论字数",
+                    f"结论约 {n} 字，规范要求 {target} 字左右",
+                    loc=para_loc(rows[start].para), group="content",
+                    key="word_count.conclusion")
+
+    want_depth = (rules.get("styles", {}).get("toc_title") or {}).get("max_depth")
+    if want_depth:
+        max_depth = 0
+        for p in doc.paragraphs:
+            m = re.search(r"toc\s*(\d)", p.style_name or "", re.I)
+            if m:
+                max_depth = max(max_depth, int(m.group(1)))
+        if doc.root is not None:
+            for instr in doc.root.iter(f"{W}instrText"):
+                t = instr.text or ""
+                if "TOC" in t.upper():
+                    m = re.search(r'\\o\s*"(\d+)-(\d+)"', t)
+                    if m:
+                        max_depth = max(max_depth, int(m.group(2)))
+        if max_depth > int(want_depth):
+            rep.add("warn", "目录层级",
+                    f"目录列到 {max_depth} 级，规范要求只到 {want_depth} 级",
+                    loc="目录", group="content",
+                    key="styles.toc_title.max_depth")
+
+
+def check_heading_numbers(rows, rules, rep):
+    """标题序号后是否空 2 格；一级标题的编号形式。"""
+    styles = rules.get("styles") or {}
+    stats = {}
+    for r in rows:
+        if r.key not in ("heading1", "heading2", "heading3", "heading4"):
+            continue
+        p = r.para
+        t = p.text.strip()
+        m = re.match(r"^(第[一二三四五六七八九十百]+章|"
+                     r"\d+(?:\.\d+){0,3})(.*)$", t)
+        if not m:
+            continue
+        num, rest = m.group(1), m.group(2)
+        gap = len(rest) - len(rest.lstrip(" \u3000\t"))
+        want = len((styles.get(r.key) or {}).get("number_gap") or "  ")
+        rec = stats.setdefault(r.key, {"n": 0, "bad": 0, "first": p})
+        rec["n"] += 1
+        if gap < want:
+            rec["bad"] += 1
+
+    for key, rec in stats.items():
+        if not rec["bad"]:
+            continue
+        desc = (styles.get(key) or {}).get("desc", key)
+        want = len((styles.get(key) or {}).get("number_gap") or "  ")
+        rep.add("warn", "标题序号",
+                f"{desc}：{rec['n']} 段里有 {rec['bad']} 段序号后不是 "
+                f"{want} 个空格",
+                loc=para_loc(rec["first"]), key=key)
+
+    if (styles.get("heading1") or {}).get("number_style") == "arabic":
+        cn = [r.para for r in rows
+              if r.key == "heading1"
+              and r.para.text.strip().startswith("第")
+              and "章" in r.para.text[:8]]
+        if cn:
+            rep.add("info", "标题序号",
+                    f"{len(cn)} 个一级标题用“第X章”编号，模板实例是阿拉伯数字"
+                    "（1  绪论）。这条涉及全书编号，需向学院确认后再改。",
+                    loc=para_loc(cn[0]), key="heading1")
+
+
+def _run_bold(r):
+    b = r.find(f"{W}rPr/{W}b")
+    return b is not None and b.get(f"{W}val") not in ("0", "false")
+
+
+def _label_bold(p, label):
+    for r in p.element.findall(f"{W}r"):
+        t = "".join(x.text or "" for x in r.iter(f"{W}t"))
+        if t.strip().startswith(label):
+            return _run_bold(r)
+    return None
+
+
+def _label_font_cn(p, label):
+    for r in p.element.findall(f"{W}r"):
+        t = "".join(x.text or "" for x in r.iter(f"{W}t"))
+        if t.strip().startswith(label):
+            rf = r.find(f"{W}rPr/{W}rFonts")
+            return rf.get(f"{W}eastAsia") if rf is not None else None
+    return None
+
+
+def check_keyword_format(rows, rules, rep):
+    styles = rules.get("styles") or {}
+    for r in rows:
+        if r.key not in ("abstract_keywords", "abstract_en_keywords"):
+            continue
+        p = r.para
+        t = p.text.strip()
+        if not t:
+            continue
+        rule = styles.get(r.key) or {}
+        sep = rule.get("separator")
+        if r.key == "abstract_keywords":
+            body = t.split("：", 1)[1] if "：" in t else t
+            wrong = re.findall(r"[;,，、]", body)
+            if sep == "；" and wrong:
+                rep.add("warn", "关键词格式",
+                        f"关键词之间应用全角分号“；”，发现 {len(wrong)} 处其他分隔符",
+                        loc=para_loc(p), key=r.key)
+            want_font = rule.get("label_font")
+            if want_font:
+                got_font = _label_font_cn(p, "关键词")
+                if got_font and got_font != want_font:
+                    rep.add("warn", "关键词格式",
+                            f"“关键词：”应为{want_font}，实际 {got_font}",
+                            loc=para_loc(p), key=r.key)
+        else:
+            body = t.split(":", 1)[1] if ":" in t else t
+            wrong = re.findall(r"[；，、]", body)
+            if sep == ";" and wrong:
+                rep.add("warn", "关键词格式",
+                        f"Keywords 之间应用半角分号“;”，发现 {len(wrong)} 处其他分隔符",
+                        loc=para_loc(p), key=r.key)
+            if rule.get("label_bold"):
+                bold = _label_bold(p, "Keywords")
+                if bold is False:
+                    rep.add("warn", "关键词格式", "“Keywords:”应加粗",
+                            loc=para_loc(p), key=r.key)
+
+
+def check_reference_format(rows, rules, rep):
+    rule = (rules.get("styles") or {}).get("reference_item") or {}
+    hanging_allowed = bool((rule.get("indent") or {}).get("hanging"))
+    gap_want = int(rule.get("gap_after_number") or 1)
+    hanging = []
+    gap_bad = []
+    field_skipped = 0
+    for r in rows:
+        if r.key != "reference_item" or not r.para.text.strip():
+            continue
+        p = r.para
+        size = p.size_pt or 12.0
+        h = max(p.pformat.get("hanging_chars") or 0,
+                (p.pformat.get("hanging_pt") or 0) / size)
+        if h > 0.01 and not hanging_allowed:
+            hanging.append(p)
+        if p.has_field:
+            field_skipped += 1
+            continue
+        t = p.text.lstrip()
+        m = re.match(r"^\[\s*\d+\s*\]", t)
+        if m:
+            rest = t[m.end():]
+            if len(rest) < gap_want or any(
+                    c not in " \t\u3000" for c in rest[:gap_want]):
+                gap_bad.append(p)
+
+    if hanging:
+        rep.add("warn", "参考文献格式",
+                f"{len(hanging)} 条参考文献有悬挂缩进，规范要求不悬挂",
+                loc=para_loc(hanging[0]), key="reference_item")
+    if gap_bad:
+        rep.add("warn", "参考文献格式",
+                f"{len(gap_bad)} 条参考文献编号后没有空 {gap_want} 格"
+                + (f"；另有 {field_skipped} 条在引用域里，工具不查" if field_skipped else ""),
+                loc=para_loc(gap_bad[0]), key="reference_item")
+
+
+def _starts_new_page(p, prev):
+    ppr = p.element.find(f"{W}pPr")
+    pb = ppr.find(f"{W}pageBreakBefore") if ppr is not None else None
+    if pb is not None and pb.get(f"{W}val") not in ("0", "false"):
+        return True
+    if prev is None:
+        return True
+    if p.section != prev.section:
+        return True
+    for br in prev.element.iter(f"{W}br"):
+        if br.get(f"{W}type") == "page":
+            return True
+    return False
+
+
+def check_new_page(rows, rules, rep):
+    styles = rules.get("styles") or {}
+    bad = []
+    prev = None
+    for r in rows:
+        if not r.para.text.strip():
+            continue
+        rule = styles.get(r.key) or {}
+        if rule.get("new_page") and not _starts_new_page(r.para, prev):
+            bad.append(r.para)
+        prev = r.para
+    if bad:
+        rep.add("warn", "分页",
+                f"{len(bad)} 处标题未检测到另起一页"
+                "（没有分页符，也不在节的开始）",
+                loc=para_loc(bad[0]))
 
 
 def classify_punct(text):
@@ -662,8 +1499,20 @@ def run_check(input_path, rules, report_path=None, rules_path=None, on_stage=Non
         ("页边距与页面尺寸", lambda: check_page(doc, rules, rep)),
         ("页码与脚注", lambda: check_page_numbering(doc, rules, rep)),
         ("章节结构", lambda: check_sections(doc, rules, rep)),
+        ("封面缩进", lambda: check_cover(doc, rows, rules, rep)),
+        ("原创性声明", lambda: check_declaration(doc, rows, rules, rep)),
+        ("图表缺题注", lambda: check_missing_captions(doc, rows, rep)),
+        ("图片与表格布局", lambda: check_image_table_layout(doc, rows, rep)),
+        ("题注标点", lambda: check_caption_punct(rows, rep)),
+        ("标题字距", lambda: check_title_gap(rows, rules, rep)),
+        ("内容与结构要求", lambda: check_content_requirements(doc, rows, rules, rep)),
+        ("标题序号", lambda: check_heading_numbers(rows, rules, rep)),
+        ("关键词格式", lambda: check_keyword_format(rows, rules, rep)),
+        ("参考文献格式", lambda: check_reference_format(rows, rules, rep)),
+        ("另起一页", lambda: check_new_page(rows, rules, rep)),
         ("图表题注与编号", lambda: check_numbering(rows, rep)),
         ("标题与正文同段", lambda: check_merged_headings(rows, rep)),
+        ("跨页保护与表格", lambda: check_pagination(doc, rows, rules, rep)),
         ("字体字号行距缩进", lambda: check_styles(doc, rows, rules, rep)),
         ("关键词", lambda: check_keywords(doc, rules, rep)),
         ("字数", lambda: check_wordcount(doc, rules, rep)),
@@ -696,7 +1545,9 @@ def write_report(rep, doc, rows, input_path, rules, rules_path, report_path):
         "# 格式检查报告", "",
         f"- 源文件：`{input_path}`",
         f"- 规则：`{rules_path or '（未提供路径）'}`",
-        f"- 错误 {rep.count('error')} · 警告 {rep.count('warn')} · 提示 {rep.count('info')}",
+        f"- 格式：错误 {rep.count('error')} · 警告 {rep.count('warn')} · "
+        f"提示 {rep.count('info')}",
+        f"- 内容与结构要求：{rep.content_count()} 条",
         "",
     ]
 
@@ -709,16 +1560,30 @@ def write_report(rep, doc, rows, input_path, rules, rules_path, report_path):
         for it in pri:
             lines.append(f"- **[{tag[it['level']]}] {it['category']}** — {it['msg']}"
                          + (f"  `{it['loc']}`" if it["loc"] else "")
-                         + fix_hint(it["category"], it.get("key")))
+                         + fix_hint(it["category"], it.get("key"),
+                                    it.get("skip_fix", False)))
     else:
         lines.append("- （无）")
 
     lines += ["", "## 完整清单", ""]
     for it in rep.items:
+        if it.get("group") == "content":
+            continue
         lines.append(f"- **[{tag[it['level']]}] {it['category']}** — {it['msg']}"
                      + (f"  `{it['loc']}`" if it["loc"] else "")
-                     + (fix_hint(it["category"], it.get("key"))
+                     + (fix_hint(it["category"], it.get("key"),
+                                 it.get("skip_fix", False))
                         if it["level"] != "info" else ""))
+
+    content = [i for i in rep.items if i.get("group") == "content"]
+    if content:
+        lines += ["", f"## 内容与结构要求（{len(content)} 条）", "",
+                  "> 这些是字数、文献数量、目录层级等要求，不属于排版格式；"
+                  "工具只报告，不修改内容。"]
+        lines.append("")
+        for it in content:
+            lines.append(f"- **[{tag[it['level']]}] {it['category']}** — {it['msg']}"
+                         + (f"  `{it['loc']}`" if it["loc"] else ""))
 
     counts = Counter(r.key for r in rows)
     lines += ["", "## 文档概况", ""]

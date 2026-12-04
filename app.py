@@ -17,9 +17,13 @@
 """
 
 import html
+import logging
 import os
+import re
 import sys
 from pathlib import Path
+
+from version import __version__
 
 # --windowed 打包后没有控制台，stdout/stderr 是 None，
 # 任何一句残留的 print 都会炸成 AttributeError。先兜住。
@@ -47,6 +51,21 @@ LEVEL_STYLE = {
     "warn": ("警告", "#b9770e"),
     "info": ("提示", "#2471a3"),
 }
+
+
+def clean_location(loc):
+    """位置串只留能在 WPS 里直接搜索的部分。
+
+    “首个：”和“（段146）”对用户是纯负担——复制到搜索框还得手动删。
+    段号保留在悬停提示和导出的报告里，界面这一栏只放可搜的文字。
+    """
+    s = (loc or "").strip()
+    s = re.sub(r"^首个：", "", s)
+    m = re.match(r"^表格\d+（(.+)）$", s)
+    if m:
+        return m.group(1).strip()
+    s = re.sub(r"（段\d+[^）]*）$", "", s).strip()
+    return s.rstrip("…").rstrip(".").strip()
 
 
 def human_size(n):
@@ -116,7 +135,8 @@ class DropZone(QLabel):
 class MainWindow(QMainWindow):
     def __init__(self, rules_path=None):
         super().__init__()
-        self.setWindowTitle("论文格式工具 — 中南林业科技大学硕士学位论文")
+        self.setWindowTitle(
+            f"论文格式工具 v{__version__} — 中南林业科技大学硕士学位论文")
         self.resize(1060, 760)
 
         self.input_path = None
@@ -199,6 +219,29 @@ class MainWindow(QMainWindow):
         self.full_tree = self._make_tree(["级别", "分类", "说明", "位置", "能否自动排版"])
         fl.addWidget(self.full_tree, 1)
         self.tabs.addTab(full, "完整清单")
+
+        self.content_tree = self._make_tree(["级别", "分类", "说明", "位置"])
+        self.tabs.addTab(self.content_tree, "内容要求")
+
+        # 位置单独放一个只读输入框：QTreeWidget 单元格里的文字没法用鼠标拖选，
+        # 而位置串的用途就是复制到 WPS 里 Ctrl+F 搜索。选中行时填入，
+        # 输入框本身可以拖选、Ctrl+C；双击行也会直接复制。
+        loc_row = QHBoxLayout()
+        loc_row.addWidget(QLabel("位置："))
+        self.loc_view = QLineEdit()
+        self.loc_view.setReadOnly(True)
+        self.loc_view.setPlaceholderText(
+            "选中一条问题，这里显示位置；可拖选或按 Ctrl+C 复制")
+        loc_row.addWidget(self.loc_view, 1)
+        self.copy_loc_btn = QPushButton("复制位置")
+        self.copy_loc_btn.setEnabled(False)
+        self.copy_loc_btn.clicked.connect(self.copy_location)
+        loc_row.addWidget(self.copy_loc_btn)
+        root.addLayout(loc_row)
+
+        for tree in (self.pri_tree, self.full_tree):
+            tree.currentItemChanged.connect(self._show_location)
+            tree.itemDoubleClicked.connect(self._copy_row_location)
 
         self.change_view = QTextBrowser()
         self.change_view.setOpenExternalLinks(False)
@@ -363,12 +406,18 @@ class MainWindow(QMainWindow):
     def show_check(self, p):
         self.pri_tree.clear()
         self.full_tree.clear()
+        self.content_tree.clear()
         self._fill_tree(self.pri_tree, p.rep.priority())
         self._fill_full(p.rep.items)
+        self._fill_content([i for i in p.rep.items
+                            if i.get("group") == "content"])
 
-        n = {lv: p.rep.count(lv) for lv in ("error", "warn", "info")}
+        n = {lv: p.rep.count(lv, group="format")
+             for lv in ("error", "warn", "info")}
+        extra = p.rep.content_count()
         self.status.setText(
-            f"检查完成：错误 {n['error']} · 警告 {n['warn']} · 提示 {n['info']}")
+            f"检查完成：格式 错误 {n['error']} · 警告 {n['warn']} · "
+            f"提示 {n['info']}；内容要求 {extra} 条")
         self.tabs.setCurrentIndex(0)
 
         self.overview_view.setHtml(self._overview_html(p))
@@ -387,6 +436,8 @@ class MainWindow(QMainWindow):
         self.full_tree.clear()
         groups = {}
         for it in items:
+            if it.get("group") == "content":
+                continue
             groups.setdefault(it["category"], []).append(it)
         for cat in sorted(groups, key=lambda c: (-len(groups[c]), c)):
             parent = QTreeWidgetItem([f"{cat}（{len(groups[cat])}）", "", "", "", ""])
@@ -398,19 +449,55 @@ class MainWindow(QMainWindow):
             self.full_tree.addTopLevelItem(parent)
         self.full_tree.expandAll()
 
+    def _show_location(self, cur, _prev=None):
+        loc = clean_location(cur.text(3)) if cur is not None else ""
+        self.loc_view.setText(loc)
+        self.copy_loc_btn.setEnabled(bool(loc))
+
+    def copy_location(self):
+        loc = self.loc_view.text()
+        if loc:
+            QApplication.clipboard().setText(loc)
+            self.status.setText(f"已复制位置：{loc[:40]}")
+
+    def _copy_row_location(self, item, _col=0):
+        loc = clean_location(item.text(3))
+        if loc:
+            self.loc_view.setText(loc)
+            self.copy_loc_btn.setEnabled(True)
+            QApplication.clipboard().setText(loc)
+            self.status.setText(f"已复制位置：{loc[:40]}")
+
+    def _fill_content(self, items):
+        for it in items:
+            label, color = LEVEL_STYLE.get(it["level"], ("", "#000000"))
+            row = QTreeWidgetItem([label, it["category"], it["msg"],
+                                   clean_location(it["loc"])])
+            row.setForeground(0, QColor(color))
+            row.setToolTip(2, it["msg"])
+            row.setToolTip(3, it["loc"])
+            self.content_tree.addTopLevelItem(row)
+
     def _row(self, it):
         label, color = LEVEL_STYLE.get(it["level"], ("", "#000000"))
-        kind = fix_kind(it["category"], it.get("key"))
-        hint = FIXABLE_LABEL if kind else MANUAL_LABEL
-        row = QTreeWidgetItem([label, it["category"], it["msg"], it["loc"], hint])
+        if it["level"] == "info":
+            kind, hint, data = None, "—", None
+        else:
+            kind = fix_kind(it["category"], it.get("key"),
+                            it.get("skip_fix", False))
+            hint = FIXABLE_LABEL if kind else MANUAL_LABEL
+            data = bool(kind)
+        row = QTreeWidgetItem([label, it["category"], it["msg"],
+                               it["loc"], hint])
         row.setForeground(0, QColor(color))
         row.setForeground(4, QColor("#1e8449" if kind else "#7f8c8d"))
         row.setToolTip(2, it["msg"])
         row.setToolTip(3, it["loc"])
-        row.setToolTip(4, f"工具会自动处理（{kind}）" if kind
-                           else "工具不会自动改，需要你自己处理")
+        row.setToolTip(4, (f"工具会自动处理（{kind}）" if kind
+                           else "提示信息，不需要处理" if data is None
+                           else "工具不会自动改，需要你自己处理"))
         # 能不能自动修要看规则键，从这列的文字（分类）反推不出来，存下来给筛选用。
-        row.setData(4, Qt.UserRole, bool(kind))
+        row.setData(4, Qt.UserRole, data)
         return row
 
     def _apply_filter(self, *_):
@@ -431,7 +518,8 @@ class MainWindow(QMainWindow):
                 hit = (not text) or any(
                     text in child.text(c) for c in range(5))
                 if hit and want is not None:
-                    hit = bool(child.data(4, Qt.UserRole)) == want
+                    d = child.data(4, Qt.UserRole)
+                    hit = d is not None and bool(d) == want
                 child.setHidden(not hit)
                 shown += hit
             parent.setHidden(shown == 0)
@@ -556,8 +644,10 @@ class MainWindow(QMainWindow):
 
 def main():
     log_path = setup_logging()
+    logging.getLogger(__name__).info("启动 论文格式工具 v%s", __version__)
     app = QApplication(sys.argv)
     app.setApplicationName("论文格式工具")
+    app.setApplicationVersion(__version__)
     app.setFont(QFont("Microsoft YaHei", 9))
     win = MainWindow()
     win.show()

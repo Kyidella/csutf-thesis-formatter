@@ -182,3 +182,77 @@ def test_大纲级别继承自样式(tmp_path):
     levels = {x.text: x.outline_level for x in d.paragraphs if x.text.strip()}
     assert levels["第一章 绪论"] == 0, "一级标题的大纲级别应为 0（来自样式）"
     assert levels["1.1 研究背景"] == 1, "二级标题的大纲级别应为 1（来自样式）"
+
+
+def test_嵌套表格退出后外层段落仍算表内(tmp_path):
+    """状态用布尔时，内层表格退出会把它置 False，
+    外层单元格里剩下的段落就被误判成表外。
+    """
+    doc = Document()
+    doc.add_paragraph("表外")
+    outer = doc.add_table(rows=1, cols=1)
+    cell = outer.cell(0, 0)
+    cell.paragraphs[0].text = "外层首段"
+    inner = cell.add_table(rows=1, cols=1)
+    inner.cell(0, 0).text = "内层"
+    cell.add_paragraph("外层后一段")
+    p = tmp_path / "t.docx"
+    doc.save(p)
+
+    got = {x.text: x.in_table for x in load(p).paragraphs}
+    assert got["表外"] is False
+    assert got["内层"] is True
+    assert got["外层后一段"] is True, "嵌套表格退出后，外层段落不该被清成表外"
+
+
+def test_格式值记录来源层(tmp_path):
+    """同一个"字体不对"，值写在 run 上和写在样式里，修法完全不同。
+    报告要能区分，所以解析时就得记住是哪一层给的。
+    """
+    from conftest import set_style_font
+
+    p = build_docx(tmp_path / "run.docx",
+                   paragraphs=[("直接格式", None, None, "黑体", "Arial", 12)])
+    para = next(x for x in load(p).paragraphs if x.text == "直接格式")
+    assert para.format_src["font_cn"] == "run"
+    assert para.format_src["font_ascii"] == "run"
+    assert para.format_src["size_pt"] == "run"
+
+    doc = Document()
+    set_style_font(doc, "Normal", cn="宋体", en="Times New Roman", size_pt=12)
+    doc.add_paragraph("走样式")
+    q = tmp_path / "style.docx"
+    doc.save(q)
+    para = next(x for x in load(q).paragraphs if x.text == "走样式")
+    assert para.format_src["font_cn"] == "style", "run 没写字号字体时应回溯到样式"
+    assert para.format_src["size_pt"] == "style"
+
+
+def test_首行缩进字符与磅值分别解析(tmp_path):
+    """子样式只写 firstLineChars=0 时，父样式的 firstLine=200 仍会继承。
+
+    只按“Chars 优先”的口径读，会看不到这个磅值——检查器因此一直漏报
+    标题多出来的首行缩进。两个单位必须各读各的。
+    """
+    from docx.oxml import OxmlElement
+
+    doc = Document()
+    nppr = doc.styles["Normal"].element.get_or_add_pPr()
+    nind = OxmlElement("w:ind")
+    nind.set(qn("w:firstLine"), "200")
+    nind.set(qn("w:firstLineChars"), "200")
+    nppr.append(nind)
+
+    hppr = doc.styles["Heading 1"].element.get_or_add_pPr()
+    hind = OxmlElement("w:ind")
+    hind.set(qn("w:firstLineChars"), "0")
+    hppr.append(hind)
+
+    doc.add_paragraph("第一章 绪论", style="Heading 1")
+    p = tmp_path / "t.docx"
+    doc.save(p)
+
+    para = next(x for x in load(p).paragraphs if x.text == "第一章 绪论")
+    assert para.pformat["first_line_chars"] == 0
+    assert para.pformat["first_line_pt"] == 10.0, \
+        "父样式的 firstLine=200 twips（10pt）必须能读到"

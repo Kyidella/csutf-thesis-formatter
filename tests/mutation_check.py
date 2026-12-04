@@ -19,8 +19,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 MUTATIONS = [
     ("docmodel.py", "TWIPS_PER_CM = 1440 / 2.54", "TWIPS_PER_CM = EMU_PER_CM",
      "页边距换算改回 EMU（2.54cm 会算成 0.004cm）"),
-    ("docmodel.py", 'ea = ea if ea is not None else defaults.get("font_cn")',
-     "ea = ea if ea is not None else None", "去掉文档级默认中文字体回退"),
+    ("docmodel.py", 'if ea is None and defaults.get("font_cn") is not None:',
+     "if False:", "去掉文档级默认中文字体回退"),
     ("docmodel.py", "if asc is None:\n            asc = a",
      "if False:\n            asc = a", "西文字体不沿样式链回退"),
     ("docmodel.py", "def _rfonts_of_rpr(rpr):",

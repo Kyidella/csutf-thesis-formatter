@@ -34,6 +34,17 @@ pagination:
   decorate: none        # 页码两侧不加修饰线
 
 # ---------------------------------------------------------------------------
+# 跨页保护（规范没写，但老师通常会管）
+#   标题被排到页底、和下面的正文分开，是很常见的返工理由。自动排版会给
+#   heading 1-4 的样式加上：
+#     keepNext  = 与下段同页
+#     keepLines = 段中不分页
+#   两项都只影响分页位置，不改变文字外观。改成 false 就只检查、不自动补。
+# ---------------------------------------------------------------------------
+pagination_guard:
+  heading_keep: true
+
+# ---------------------------------------------------------------------------
 # 样式规则
 #   font_cn/font_en  中/西文字体
 #   size_pt          字号（pt）
@@ -153,6 +164,7 @@ styles:
   # ---- 摘要 ----
   abstract_title:
     desc: 摘要（两字间空 2 格）
+    character_gap: 2
     new_page: true
     font_cn: 黑体
     font_en: Times New Roman
@@ -242,6 +254,7 @@ styles:
   # ---- 目录 ----
   toc_title:
     desc: 目录（两字间空 2 格）
+    character_gap: 2
     new_page: true
     font_cn: 黑体
     font_en: null
@@ -499,6 +512,7 @@ styles:
 
   ack_title:
     desc: 致谢标题（两字间空 2 格）
+    character_gap: 2
     new_page: true
     font_cn: 黑体
     font_en: Times New Roman
@@ -634,6 +648,14 @@ required_sections:
   - {key: appendix_b,       label: 附录B,          style: appendix_title}
   - {key: acknowledgment,   label: 致谢,           style: ack_title}
 
+# 原创性声明 / 版权使用授权书（学校模板：黑体 22 磅、居中、加粗、无缩进）
+declaration:
+  title_keywords: ["原创性声明", "版权使用授权书"]
+  title_font_cn: 黑体
+  title_size_pt: 22.0
+  title_align: center
+  body_first_line_chars: 2
+
 word_count:
   thesis_total: [30000, 80000]     # 硕士 3～8 万字
   abstract_cn: 800                 # 左右
@@ -677,19 +699,6 @@ fallback:
 # ---------------------------------------------------------------------------
 not_implemented:
   keys:
-    # ---- 数量类 ----
-    - key: reference_count.min
-      desc: 参考文献不少于 80 篇
-      why: 没做参考文献数量统计
-    - key: reference_count.foreign_min_ratio
-      desc: 外文文献一般应占三分之一
-      why: 要先能判中外文文献，规则没定
-    - key: word_count.abstract_cn
-      desc: 中文摘要 800 字左右
-      why: 现在只查正文总字数
-    - key: word_count.conclusion
-      desc: 结论 2000 字左右
-      why: 同上；结论段落要先能可靠切出来
     # ---- 页码的外观（位置/字体用了哪条，编码见 formatter.plan_numbering）----
     - key: pagination.position
       desc: 页码在页脚居中
@@ -705,8 +714,8 @@ not_implemented:
       why: 同上
     # ---- 整块没做的 ----
     - key: styles.cover_*
-      desc: 封面全部字段（分类号/密级、学校代号/学号、题目、副标题、作者导师、日期、英文题目）
-      why: 整块没做。分类器把封面区标成 cover 之后就不再处理
+      desc: 封面全部字段的字体/字号/对齐（缩进和作者信息字号已做）
+      why: 1 号/2 号封面版式不同，整块套样式容易改坏；目前只做缩进和作者字号
     - key: styles.citation.*
       desc: 引用标注用半角中括号 [n]、Times New Roman、上标
       why: 这些字落在 Zotero 引用域里，域内内容一律不改
@@ -719,43 +728,23 @@ not_implemented:
     - key: styles.toc_common.*
       desc: 目录页码右对齐、点前导符
       why: 目录条目由 TOC 域生成，改了会被覆盖，整类跳过
-    - key: styles.toc_title.max_depth
-      desc: 目录只列到三级
-      why: 要能读 TOC 域的开关参数
     # ---- 一类一类的 ----
-    - key: styles.*.new_page
-      desc: 各章节标题/摘要/ABSTRACT/参考文献/致谢/附录另起一页
-      why: 分页效果要渲染后才能判断，.docx 里没有分页信息
-    - key: styles.*.blank_line_after
-      desc: 标题、摘要标题、参考文献标题后空一行
-      why: 空行靠段落判定，规则里没定义"空行"怎么算
-    - key: styles.*.blank_line_before
-      desc: 关键词行前空一行
-      why: 同上
-    - key: styles.*.number_gap
-      desc: 一级标题序号与标题之间空 2 格
-      why: 涉及全书编号形式（见 fallback），要先向学院确认
-    - key: styles.*.number_style
-      desc: 一级标题序号用阿拉伯数字（理工科）
-      why: 同上，属"改内容"而非"改格式"
     - key: styles.table_continued.format
-      desc: 续表重复表编号并重复表头
-      why: 需要跨页信息，.docx 里没有
+      desc: 续表重复表编号（“续表2.1”）并重复表头
+      why: 表头重复已检查（缺了会提示手动设置）；“续表”编号行仍未做
     - key: styles.*.numbering
       desc: 图表按章编号（图1.1 / 表2.2）
       why: 检查器按这个格式写死了正则，规则值本身没读
-    - key: styles.*.label_font
-      desc: "「关键词：」「Keywords:」这几个字用黑体"
-      why: 标签与内容在同一个 run 里，要拆字才做得到，而拆 run 有风险
-    - key: styles.*.label_bold
-      desc: "「Keywords:」加粗"
-      why: 同 label_font
-    - key: styles.*.separator
-      desc: 关键词之间用全角分号（英文摘要用半角）
-      why: 检查器只查了"最后一个词后不该有标点"
-    - key: styles.reference_item.indent.hanging
-      desc: 参考文献不悬挂缩进
-      why: 检查器只查了首行缩进与左缩进，没查悬挂
-    - key: styles.reference_item.gap_after_number
-      desc: 参考文献编号与内容之间空 1 格
-      why: 参考文献列表在 Zotero 书目域里，域内不改
+    # ---- 审计发现、原先没登记的缺口 ----
+    - key: styles.footnote.*
+      desc: 脚注字体/字号/左对齐/单倍行距
+      why: 目前只查了脚注编号格式和每页重编，正文样式没查
+    - key: styles.cover_en_title.capitalization
+      desc: 英文题目每个实词首字母大写
+      why: 需要英文分词和大小写规则，还没做
+    - key: styles.abstract_en_body.punct_space
+      desc: 英文摘要标点符号后有一个半角空格
+      why: 还没查
+    - key: layout.no_large_blank
+      desc: 非章节末尾底部不要留大片空白
+      why: 必须渲染后才能判断，.docx 里没有分页信息

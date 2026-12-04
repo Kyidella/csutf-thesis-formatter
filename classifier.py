@@ -31,12 +31,18 @@ ANCHORS = [
 TEXT_RULES = [
     (re.compile(r"^\s*续\s*表"), "table_continued"),
     (re.compile(r"^\s*表\s*\d+[.\-–]\d+"), "table_caption"),
+    (re.compile(r"^\s*Tab(?:le)?\.?\s*\d+[.\-–]\d+", re.I), "table_caption"),
     (re.compile(r"^\s*图\s*\d+[.\-–]\d+"), "figure_caption"),
+    (re.compile(r"^\s*Fig(?:ure)?\.?\s*\d+[.\-–]\d+", re.I), "figure_caption"),
     (re.compile(r"^\s*\[\s*\d+"), "reference_item"),
     (re.compile(r"^关键词"), "abstract_keywords"),
     (re.compile(r"^Keywords\s*:", re.I), "abstract_en_keywords"),
     (re.compile(r"^数据来源"), "table_note"),
     (re.compile(r"^(图片来源|注：)"), "figure_note"),
+    # 分图注：以（a）开头、同一段里还有（b）。这类段落实际是图注，
+    # 不识别就会被当正文，居中会丢、还会被套上首行缩进。
+    (re.compile(r"^\s*[（(]\s*a\s*[）)].*[（(]\s*b\s*[）)]", re.I),
+     "figure_note"),
 ]
 
 # 标题候选的排除条件：太长、或带句末/句中标点，就不是标题
@@ -59,6 +65,35 @@ ARABIC_L1_MAX_LEN = 30
 
 STYLE_HEADING = re.compile(r"heading\s*(\d)", re.I)
 LONE_HEADINGS = {"摘要", "abstract", "目录", "参考文献", "致谢", "结论"}
+
+COVER_FIELD_LABELS = ("作者姓名", "导师姓名", "培养学院", "学科名称",
+                      "研究方向", "提交日期")
+
+
+def cover_kind(p):
+    """封面/声明页段落的小类，用来查缩进。
+
+    封面不套样式（版式各人不同），但“哪些段不该有首行缩进”是明确的：
+    分类号、学校代号、居中标题、声明页标题应为 0；作者信息应为 6 字符。
+    """
+    t = "".join(p.text.split())
+    if not t:
+        return None
+    if t.startswith(("分类号", "学校代号")):
+        return "label"
+    if t.startswith(COVER_FIELD_LABELS):
+        label = next(x for x in COVER_FIELD_LABELS if t.startswith(x))
+        rest = t[len(label):].lstrip("：:")
+        # 有的封面是“标签右对齐、值在下一行居中”，标签段本身不该有缩进；
+        # 只有标签和值在同一段（模板写法）才要求首行缩进 6 字符。
+        if (p.align or "") == "right" or not rest:
+            return "field_label"
+        return "field"
+    if "原创性声明" in t or "版权使用授权书" in t:
+        return "decl_title"
+    if p.align == "center":
+        return "center"
+    return None
 
 
 @dataclass
@@ -187,6 +222,10 @@ def classify(doc):
 
         # --- 5. 按所在章节归属 ---
         key = ctx_key or "body"
+        # 致谢落款（姓名、日期）原文通常是右对齐。套正文样式会把对齐改成
+        # 两端对齐、跑到左边，所以单独归类，检查和排版都跳过它。
+        if key == "ack_body" and p.align == "right":
+            key = "ack_signature"
         rows.append(Classified(p.index, key, None, f"章节上下文({ctx_key or '正文'})", p))
 
     return rows

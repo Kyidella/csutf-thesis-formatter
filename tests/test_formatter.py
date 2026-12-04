@@ -112,11 +112,16 @@ def test_页码按前置与正文分段(tmp_path, rules):
 
     apply(src, rules, dst)
     from docmodel import load
-    fmts = {s.index: s.pg_num_fmt for s in load(dst).sections}
-    assert fmts[1] == "upperRoman", "摘要所在节应为大写罗马数字"
-    assert fmts[2] == "upperRoman", "目录所在节应为大写罗马数字"
-    assert fmts[3] == "decimal", "正文所在节应为阿拉伯数字"
-    assert fmts[0] is None or fmts[0] != "upperRoman", "封面不动"
+    secs = {s.index: s for s in load(dst).sections}
+    assert secs[1].pg_num_fmt == "upperRoman", "摘要所在节应为大写罗马数字"
+    assert secs[2].pg_num_fmt == "upperRoman", "目录所在节应为大写罗马数字"
+    assert secs[3].pg_num_fmt == "decimal", "正文所在节应为阿拉伯数字"
+    assert secs[0].pg_num_fmt is None or secs[0].pg_num_fmt != "upperRoman", "封面不动"
+    # 只有每组的第一节重新开始，后面的节必须接着上一节编号。
+    # 每个节都写 start=1 会让页脚每章都从 1 重来（用户实测）。
+    assert secs[1].pg_num_start == "1"
+    assert secs[2].pg_num_start is None
+    assert secs[3].pg_num_start == "1"
 
 
 def test_只改两个xml其余部件逐字节不变(tmp_path, rules):
@@ -449,7 +454,8 @@ def test_图片和文字同段时仍然排版_但行距被钉成单倍(tmp_path,
     assert stat["unclipped"] == 1, "该给它钉一个单倍行距"
 
     from docmodel import load, W
-    p = load(dst).paragraphs[1]
+    p = next(x for x in load(dst).paragraphs
+             if x.text.strip() == "图2.1 带图的题注")
     assert p.style_id, "有文字的图片段落应该照常套样式"
     # docmodel 把 lineRule=auto 换算成倍数，所以"单倍"在这里是 ("multiple", 1.0)
     ls = p.pformat.get("line_spacing")
@@ -498,3 +504,294 @@ def test_ABSTRACT标题按规范保持加粗(tmp_path, rules):
     dst = tmp_path / "b.docx"
     apply(src, rules, dst)
     assert _style_bold_in(dst, "ABSTRACT 标题") is True
+
+
+def _style_ind_in(dst, style_name):
+    import zipfile
+    from lxml import etree
+    from docmodel import W
+    root = etree.fromstring(zipfile.ZipFile(dst).read("word/styles.xml"))
+    for s in root.findall(f"{W}style"):
+        nm = s.find(f"{W}name")
+        if nm is not None and (nm.get(f"{W}val") or "").lower() == style_name.lower():
+            ind = s.find(f"{W}pPr/{W}ind")
+            if ind is None:
+                return {}
+            return {k.split("}")[-1]: v for k, v in ind.attrib.items()}
+    raise AssertionError(f"没找到样式 {style_name}")
+
+
+def _style_has_keep(dst, style_name):
+    import zipfile
+    from lxml import etree
+    from docmodel import W
+    root = etree.fromstring(zipfile.ZipFile(dst).read("word/styles.xml"))
+    for s in root.findall(f"{W}style"):
+        nm = s.find(f"{W}name")
+        if nm is not None and (nm.get(f"{W}val") or "").lower() == style_name.lower():
+            ppr = s.find(f"{W}pPr")
+            return (ppr is not None
+                    and ppr.find(f"{W}keepNext") is not None
+                    and ppr.find(f"{W}keepLines") is not None)
+    raise AssertionError(f"没找到样式 {style_name}")
+
+
+def _add_style_ind(style, **attrs):
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    ppr = style.element.get_or_add_pPr()
+    ind = ppr.find(qn("w:ind"))
+    if ind is None:
+        ind = OxmlElement("w:ind")
+        ppr.append(ind)
+    for k, v in attrs.items():
+        ind.set(qn(f"w:{k}"), str(v))
+
+
+def test_标题首行缩进零值同时写磅值(tmp_path, rules):
+    """原稿 heading 1-4 同时写了 firstLine=0 和 firstLineChars=0。
+
+    上一版只写 Chars=0，WPS 继续继承 Normal 的 firstLine=200，所有标题
+    都多出一截首行缩进。用户肉眼发现的。
+    """
+    doc = Document()
+    _add_style_ind(doc.styles["Normal"], firstLine=200, firstLineChars=200)
+    doc.add_paragraph("第一章 绪论", style="Heading 1")
+    src = tmp_path / "a.docx"
+    doc.save(src)
+    dst = tmp_path / "b.docx"
+    apply(src, rules, dst)
+
+    ind = _style_ind_in(dst, "heading 1")
+    assert ind.get("firstLineChars") == "0"
+    assert ind.get("firstLine") == "0", \
+        "0 值必须同时写磅值，否则 WPS 会继承 Normal 的 200"
+
+
+def test_标题补上跨页保护(tmp_path, rules):
+    """规范没写，但老师通常要求标题不要孤零零留在页底。
+
+    自动排版给 heading 1-4 的样式加 keepNext / keepLines。
+    """
+    extra = dict(rules)
+    extra["pagination_guard"] = {"heading_keep": True}
+    doc = Document()
+    ppr = doc.styles["Heading 1"].element.get_or_add_pPr()
+    for tag in ("keepNext", "keepLines"):
+        node = ppr.find(qn(f"w:{tag}"))
+        if node is not None:
+            ppr.remove(node)
+    doc.add_paragraph("第一章 绪论", style="Heading 1")
+    src = tmp_path / "a.docx"
+    doc.save(src)
+    dst = tmp_path / "b.docx"
+
+    changes, _, _, _ = apply(src, extra, dst)
+    assert _style_has_keep(dst, "heading 1")
+    assert any("跨页保护" in c.what for c in changes), \
+        "补了跨页属性就要在改动清单里说清楚"
+
+
+def test_英文题注按题注样式居中(tmp_path, rules):
+    """Figure / Table 开头的英文题注原先被当正文，居中丢了。
+
+    归到题注类型后，套的是“图题 / 表题”样式（居中、无缩进）。
+    """
+    from docx import Document
+    doc = Document()
+    doc.add_paragraph("Figure 1.1 Technical route")
+    doc.add_paragraph("Table2.1 Elution gradients")
+    doc.add_paragraph("(a) Phenotypic characteristics; (b) Average fruit weight")
+    src = tmp_path / "a.docx"
+    doc.save(src)
+    dst = tmp_path / "b.docx"
+    apply(src, rules, dst)
+
+    from docmodel import load
+    by_text = {p.text: p for p in load(dst).paragraphs}
+    fig = by_text["Figure 1.1 Technical route"]
+    tab = by_text["Table2.1 Elution gradients"]
+    note = by_text["(a) Phenotypic characteristics; (b) Average fruit weight"]
+    assert fig.style_name == "图题" and fig.align == "center"
+    assert tab.style_name == "表题" and tab.align == "center"
+    assert note.style_name == "图注" and note.align == "center"
+
+
+def test_标题与图片之间的空段也设同页(tmp_path, rules):
+    """标题和图片之间隔着空段时，Word 的 keepNext 只拴住空段，图片仍会跑。
+
+    1.4 技术路线、4.3.2 都是这个结构。空段必须一起拴上。
+    """
+    from conftest import add_fake_image
+
+    doc = Document()
+    doc.add_paragraph("1.4 技术路线", style="Heading 2")
+    doc.add_paragraph("")
+    pic = doc.add_paragraph("")
+    add_fake_image(pic)
+    src = tmp_path / "a.docx"
+    doc.save(src)
+    dst = tmp_path / "b.docx"
+
+    _, notes, _, _ = apply(src, rules, dst)
+    from docmodel import load
+    d = load(dst)
+    assert d.paragraphs[1].pformat.get("keep_next") is True, \
+        "标题和图片之间的空段必须设「与下段同页」"
+    assert any("空段补了" in n for n in notes)
+
+
+def test_保留eastAsia提示避免引号变西文(tmp_path, rules):
+    """run 上的 hint="eastAsia" 决定“”这类共用字符用哪套字形。
+
+    整块删 rFonts 会把 hint 一起删掉，WPS 就按西文字体渲染引号，
+    看起来像全文引号变成了英文引号。只能删字体名，不能删 hint。
+    """
+    from docx.oxml import OxmlElement
+    import zipfile
+    from lxml import etree
+    from docmodel import W
+
+    doc = Document()
+    p = doc.add_paragraph()
+    r = p.add_run("“油茶”")
+    rpr = r._element.get_or_add_rPr()
+    rf = OxmlElement("w:rFonts")
+    rf.set(qn("w:hint"), "eastAsia")
+    rf.set(qn("w:ascii"), "宋体")
+    rpr.insert(0, rf)
+    src = tmp_path / "a.docx"
+    doc.save(src)
+    dst = tmp_path / "b.docx"
+    apply(src, rules, dst)
+
+    root = etree.fromstring(zipfile.ZipFile(dst).read("word/document.xml"))
+    for run in root.iter(f"{W}r"):
+        t = "".join(x.text or "" for x in run.iter(f"{W}t"))
+        if "“油茶”" in t:
+            fonts = run.find(f"{W}rPr/{W}rFonts")
+            assert fonts is not None, "hint 必须保留"
+            assert fonts.get(f"{W}hint") == "eastAsia"
+            assert fonts.get(f"{W}ascii") is None, "字体名仍要清掉"
+            return
+    raise AssertionError("没找到目标 run")
+
+
+def test_参考文献标题后补空行(tmp_path, rules):
+    """规范要求标题下方空一行空白行，学校模板里也是一个空段落。
+
+    原先只把标题套了样式，空行没补，标题和第一条参考文献贴在一起。
+    """
+    src = build_docx(tmp_path / "a.docx", paragraphs=[
+        ("参考文献",),
+        ("[1] 张三. 论文[J]. 学报, 2020.",),
+    ])
+    dst = tmp_path / "b.docx"
+    apply(src, rules, dst)
+
+    from docmodel import load
+    d = load(dst)
+    idx = next(p.index for p in d.paragraphs if p.text.strip() == "参考文献")
+    assert d.paragraphs[idx + 1].text.strip() == "", "标题后应有一个空段落"
+
+
+def test_已有空行不重复补(tmp_path, rules):
+    src = build_docx(tmp_path / "a.docx", paragraphs=[
+        ("参考文献",),
+        ("",),
+        ("[1] 张三. 论文[J]. 学报, 2020.",),
+    ])
+    dst = tmp_path / "b.docx"
+    apply(src, rules, dst)
+
+    from docmodel import load
+    d = load(dst)
+    idx = next(p.index for p in d.paragraphs if p.text.strip() == "参考文献")
+    assert d.paragraphs[idx + 1].text.strip() == ""
+    assert d.paragraphs[idx + 2].text.strip() != "", "空行不应重复"
+
+
+def test_致谢落款保持右对齐(tmp_path, rules):
+    """落款不能套正文样式：原名右对齐，套完会变成两端对齐、跑到左边。"""
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    doc = Document()
+    doc.add_paragraph("致  谢")
+    doc.add_paragraph("感谢导师的悉心指导。")
+    name = doc.add_paragraph("张三")
+    name.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    date = doc.add_paragraph("2026年6月")
+    date.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    src = tmp_path / "a.docx"
+    doc.save(src)
+    dst = tmp_path / "b.docx"
+    apply(src, rules, dst)
+
+    from docmodel import load
+    d = load(dst)
+    for text in ("张三", "2026年6月"):
+        p = next(x for x in d.paragraphs if x.text.strip() == text)
+        assert p.align == "right", f"{text} 应保持右对齐"
+        assert p.style_id is None, f"{text} 不应被套正文样式"
+
+
+def test_封面缩进被修正(tmp_path, rules):
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    def set_ind(p, chars):
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        ppr = p._p.get_or_add_pPr()
+        ind = OxmlElement("w:ind")
+        ind.set(qn("w:firstLineChars"), str(int(round(chars * 100))))
+        ppr.append(ind)
+
+    doc = Document()
+    p = doc.add_paragraph("分类号：    10538      密级：")
+    set_ind(p, 3)
+    t = doc.add_paragraph("硕士学术学位论文")
+    t.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    set_ind(t, 2)
+    f = doc.add_paragraph("作 者 姓 名：  张三")
+    from conftest import set_font
+    for run in f.runs:
+        set_font(run, size_pt=12)
+    set_ind(f, 8)
+    doc.add_paragraph("摘  要")
+    src = tmp_path / "a.docx"
+    doc.save(src)
+    dst = tmp_path / "b.docx"
+    apply(src, rules, dst)
+
+    from docmodel import load
+    d = load(dst)
+    label = next(x for x in d.paragraphs if x.text.startswith("分类号"))
+    title = next(x for x in d.paragraphs if x.text.strip() == "硕士学术学位论文")
+    field = next(x for x in d.paragraphs if x.text.strip().startswith("作 者"))
+    assert label.pformat.get("first_line_chars") == 0
+    assert title.pformat.get("first_line_chars") == 0
+    assert field.pformat.get("first_line_chars") == 6
+    assert abs(field.size_pt - 14.0) < 0.01, "作者信息字号应改为四号"
+
+
+def test_图片和图题之间补同页(tmp_path, rules):
+    from conftest import add_fake_image
+
+    doc = Document()
+    pic = doc.add_paragraph("")
+    add_fake_image(pic)
+    doc.add_paragraph("图2.7 WRKY75的表达动态")
+    doc.add_paragraph("Fig.2.7 Expression Dynamics of WRKY75 Gene")
+    src = tmp_path / "a.docx"
+    doc.save(src)
+    dst = tmp_path / "b.docx"
+    apply(src, rules, dst)
+
+    from docmodel import load, has_drawing
+    d = load(dst)
+    img = next(x for x in d.paragraphs if has_drawing(x.element))
+    cap = next(x for x in d.paragraphs
+               if x.text.strip().startswith("图2.7"))
+    assert img.pformat.get("keep_next") is True, "图片必须拴住下面的图题"
+    assert cap.pformat.get("keep_next") is True, "中文图题必须拴住英文图题"

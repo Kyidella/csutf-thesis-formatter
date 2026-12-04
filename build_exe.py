@@ -1,7 +1,10 @@
 """一条命令把 app.py 打包成单文件 exe。
 
     python build_exe.py            打包
-    python build_exe.py --clean    先清掉上次的 build/dist 再打包
+    python build_exe.py --clean    先清掉当前版本的产物（其他版本保留）
+
+产物名带版本号（读 version.py），例如 ThesisFormatter-v0.2.0.exe。
+旧版本的产物留在 dist/ 里，需要回退时直接拿旧的那个。
 
 为什么要先把规则文件复制一份：仓库里的规则文件名是中文
 （`中南林科大_硕士_学术学位_理工类.yaml`），中文路径进 PyInstaller 的
@@ -34,10 +37,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+from version import __version__
+
 ROOT = Path(__file__).resolve().parent
 RULES_DIR = ROOT / "rules"
 STAGE = ROOT / "build" / "staged_rules"
 NAME = "ThesisFormatter"
+FULL_NAME = f"{NAME}-v{__version__}"
 
 # 这些 Qt 模块 app.py 一个都用不到，排掉能小几十 MB。
 # 排错了会让 exe 起来就崩，所以打完必须真的运行一次。
@@ -68,7 +74,8 @@ def stage_rules():
 
 
 def _exe_path():
-    return ROOT / "dist" / (f"{NAME}.exe" if sys.platform == "win32" else NAME)
+    return ROOT / "dist" / (f"{FULL_NAME}.exe" if sys.platform == "win32"
+                            else FULL_NAME)
 
 
 def check_not_running():
@@ -77,26 +84,35 @@ def check_not_running():
     Windows 不允许删/覆盖正在运行的程序，否则 PyInstaller 会甩一堆
     PermissionError 的堆栈，看不出真正的原因（实测踩到）。
     """
-    exe = _exe_path()
-    if not exe.exists():
-        return
-    try:
-        exe.rename(exe)          # 能改名就说明没被占用，改回去
-        exe.rename(exe)
-    except OSError:
-        sys.exit(f"「{exe.name}」正在运行，先把它关掉再打包。\n"
-                 f"（Windows 不允许覆盖正在运行的程序）")
+    for exe in (_exe_path(),
+                ROOT / "dist" / FULL_NAME / _exe_path().name):
+        if not exe.exists():
+            continue
+        try:
+            exe.rename(exe)          # 能改名就说明没被占用，改回去
+            exe.rename(exe)
+        except OSError:
+            sys.exit(f"「{exe.name}」正在运行，先把它关掉再打包。\n"
+                     f"（Windows 不允许覆盖正在运行的程序）")
 
 
 def clean():
-    for d in (ROOT / "build", ROOT / "dist"):
+    """只清当前版本的产物，dist/ 里其他版本保留，方便回退。"""
+    targets = [ROOT / "build",
+               ROOT / "dist" / FULL_NAME,
+               ROOT / "dist" / f"{FULL_NAME}.exe",
+               ROOT / "dist" / f"{FULL_NAME}-portable.zip"]
+    for d in targets:
         if not d.exists():
             continue
         try:
-            shutil.rmtree(d)
+            if d.is_dir():
+                shutil.rmtree(d)
+            else:
+                d.unlink()
         except PermissionError:
-            sys.exit(f"删不掉 {d.name}/ —— 多半是打包好的程序还开着，先关掉窗口。")
-        print(f"  清掉 {d.name}/")
+            sys.exit(f"删不掉 {d.name} —— 多半是程序还开着，先关掉窗口。")
+        print(f"  清掉 {d.name}")
 
 
 # 分发时要一并给出的文件（LGPL 合规：exe 里含 Qt 二进制，必须附许可）
@@ -108,7 +124,7 @@ def _run_pyinstaller(onefile):
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--windowed",
         "--onefile" if onefile else "--onedir",
-        "--name", NAME,
+        "--name", FULL_NAME,
         f"--add-data={STAGE}{';' if sys.platform == 'win32' else ':'}rules",
     ]
     for m in EXCLUDES:
@@ -130,18 +146,18 @@ def _copy_legal(dst_dir):
 
 def build_onedir():
     _run_pyinstaller(onefile=False)
-    folder = ROOT / "dist" / NAME
+    folder = ROOT / "dist" / FULL_NAME
     if not folder.exists():
         sys.exit("没看到 onedir 产物")
     _copy_legal(folder)
     # zip 名必须是纯 ASCII。GitHub 的 Release 附件会丢掉文件名里的非 ASCII 字符——
     # 实测 "ThesisFormatter-免安装版.zip" 传上去变成了 "ThesisFormatter-.zip"（一个光秃秃的
     # 连字符），用户根本看不出那是什么。所以这里叫 portable，别改回中文。
-    zip_base = ROOT / "dist" / f"{NAME}-portable"
+    zip_base = ROOT / "dist" / f"{FULL_NAME}-portable"
     out = shutil.make_archive(str(zip_base), "zip",
-                              root_dir=folder.parent, base_dir=NAME)
+                              root_dir=folder.parent, base_dir=FULL_NAME)
     mb = Path(out).stat().st_size / (1024 ** 2)
-    print(f"\n  打包完成：{out}（{mb:.0f} MB，解压后双击 {NAME}.exe）")
+    print(f"\n  打包完成：{out}（{mb:.0f} MB，解压后双击 {FULL_NAME}.exe）")
     print("  解压即用：不写临时目录、启动快、不容易被杀软拦。")
 
 
@@ -173,7 +189,8 @@ def build(do_clean, mode="onefile"):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--clean", action="store_true", help="先清掉 build/dist")
+    ap.add_argument("--clean", action="store_true",
+                    help="先清掉当前版本的产物（其他版本保留）")
     ap.add_argument("--mode", choices=("onefile", "onedir", "both"),
                     default="onefile",
                     help="单文件 / 文件夹 / 两个都出（默认单文件）")
