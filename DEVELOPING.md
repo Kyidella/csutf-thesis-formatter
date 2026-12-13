@@ -21,7 +21,7 @@
 | `gui_worker.py` | 界面的后台线程与错误翻译（不 import 控件，可无头测试） |
 | `build_exe.py` | 一条命令打包成单文件 exe |
 | `exp/` | 对照实验的脚本与产物 |
-| `tests/` | 188 条测试 + 变异测试（46 处） |
+| `tests/` | 202 条测试 + 变异测试（46 处） |
 
 规则在 `rules/中南林科大_硕士_学术学位_理工类.yaml`，来源是学校模板 `word/comments.xml` 里的 **39 条批注**。
 
@@ -90,10 +90,24 @@ QtCore/QtWidgets，双击起得来。
 看着像杂物，其实是义务；少了就是许可不合规。明细见
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
+### 分发与许可合规（维护者）
+
+`THIRD_PARTY_NOTICES.md` 是给用户看的许可声明，不要往里塞内部说明。合规细节记在这里：
+
+- 发布 exe 等于分发 Qt 的二进制。LGPLv3 要求：
+  1. 附 LGPLv3 许可全文（`LICENSE-LGPLv3.txt` 已随包）；
+  2. 说明使用的 Qt 版本（打包用 PySide6 6.11.2 / Qt 6.11）；
+  3. 保持动态链接（PyInstaller 默认以 DLL 形式带上，不是静态链接）；
+  4. 不修改 Qt 本身。
+- 如果不想分发 Qt 的二进制，可以不发布 exe，只发源码，让使用者自己
+  `pip install -r requirements-gui.txt && python app.py`。
+- 真实论文样本、学校模板原件都不入库：前者含姓名和未发表内容，后者属于学校材料。
+  回归测试用的样本放在 `../论文/` 下，文件不在就自动跳过。
+
 ## 测试
 
 ```bash
-python -m pytest tests/            # 188 条
+python -m pytest tests/            # 202 条
 python tests/mutation_check.py     # 故意改坏源码，看测试抓不抓得到
 ```
 
@@ -142,7 +156,7 @@ lxml 的元素代理是临时的，同一个节点每次访问都可能是新的
 `[False, False, False]`——该保护的没保护上。元素的 `hash`/`==` 是按底层节点算的，才可靠。
 
 **9. 改完首尾出现空格，必须补 `xml:space="preserve"`。**
-否则 Word 渲染时把空格吃掉。实测：NBSP 换成半角空格后，`genes (e.g.,` 和 `CoEXPA2)`
+否则 Word 渲染时把空格吃掉。实测：NBSP 换成半角空格后，`genes (e.g.,` 和 `DemoGene2)`
 会被粘成一个词；跨节点的题注（图号"3"在图名隔壁的 `w:t` 里）也会白改。
 只给"我们新造出来"的首尾空格补，原本就有的裸空格保持原样，免得不小心改变别处的渲染。
 （另外：`s[:1] in " \t"` 这种写法不能用，空串是任何字符串的子串，`"" in " \t"` 为真。）

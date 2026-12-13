@@ -112,7 +112,7 @@ def test_空段不计入格式统计(tmp_path, rules):
 
     p = build_docx(tmp_path / "t.docx", paragraphs=[
         ("摘  要", None, "center", "黑体", "Times New Roman", 18),
-        ("本文研究了油茶果实的滞育机制。", None, None, "宋体", "Times New Roman", 12),
+        ("本文研究了示例植物的生长机制。", None, None, "宋体", "Times New Roman", 12),
     ])
     # 再手工塞一个"空段但带 24pt 直接格式"的段落
     from docx import Document
@@ -168,7 +168,7 @@ def test_标点_比例式冒号降级():
 def test_不换行空格被抓到(tmp_path, rules):
     """U+00A0 是 AI 生成文本的常见痕迹；WPS 里显示成 °。"""
     p = build_docx(tmp_path / "t.docx", paragraphs=[
-        ("Camellia oleifera\u00a0Abel. is a woody plant.",)])
+        ("Examplea plantus\u00a0Author. is a woody plant.",)])
     rep, _, _ = run_check(p, rules)
     assert msgs(rep, "异常字符", "warn"), "NBSP 应被报出来"
     assert "不换行空格" in msgs(rep, "异常字符", "warn")[0]
@@ -244,7 +244,7 @@ def test_能自动修的标出层级_不能的标需人工():
     assert FIXABLE_LABEL in fix_hint("图题格式")
     # 层次是内部概念，只出现在悬停提示里，不印在报告上
     assert fix_kind("字号") == "样式级"
-    assert MANUAL_LABEL in fix_hint("脚注"), "脚注排版器确实不处理，必须标出来"
+    assert FIXABLE_LABEL in fix_hint("脚注"), "脚注编号和正文现在会自动改"
     assert MANUAL_LABEL in fix_hint("缺失章节")
     assert MANUAL_LABEL in fix_hint("某个还没实现的新分类"), "没登记的按保守处理"
 
@@ -254,7 +254,7 @@ def test_目录条目即便分类能修也要标需人工():
 
     它是「字号」「对齐」这些能自动修的分类，只看分类会标成"支持自动排版"，
     用户点了自动排版却什么也没变——报告等于承诺了工具不会做的事。
-    所以判定必须落到规则键上。这是拿真论文跑出来的：某样本论文排版完，
+    所以判定必须落到规则键上。这是拿真论文跑出来的：某份论文排版完，
     剩下的警告几乎全是目录项，且全被标成了"支持自动排版"。
     """
     assert fix_kind("字号", "toc_entry_2") is None, "目录条目的字号修不了"
@@ -383,9 +383,9 @@ def test_标题和正文挤在同一段会被报出来(tmp_path, rules):
     p = build_docx(tmp_path / "t.docx", paragraphs=[("正文一。",)])
     d = Document(p)
     par = d.add_paragraph()
-    par.add_run("3.2.3 镉胁迫触发木质素合成基因的转录上调")
+    par.add_run("3.2.3 示例环境因子触发代谢通路的表达变化")
     par.add_run().add_break()                       # 软回车
-    par.add_run("为进一步了解镉耐受的分子机制，我们分析了相关基因的表达谱。")
+    par.add_run("为进一步了解示例耐受的分子机制，我们分析了相关通路的表达谱。")
     d.save(p)
 
     rep, _, _ = run_check(p, rules)
@@ -537,14 +537,26 @@ def test_排版后跨页保护不再报警(tmp_path, rules):
     assert not msgs(rep, "跨页保护"), "自动排版补上之后不该再报"
 
 
-def test_表格跨页属性给位置提示(tmp_path, rules):
-    """表格只提示、不自动改；位置要能搜到表题或首行首格。"""
+def test_表格跨页不再逐张提示(tmp_path, rules):
+    """docx 判断不了表格真实分页，逐张提示只会制造噪声。"""
     p = build_docx(tmp_path / "t.docx", paragraphs=[("正文。",)], add_table=True)
     rep, _, _ = run_check(p, rules)
-    hit = [i for i in rep.items if i["category"] == "表格跨页"]
-    assert hit, "表格没禁止跨页断行、没重复表头，应提示"
-    assert "表格1" in hit[0]["loc"]
-    assert "重复标题行" in hit[0]["msg"]
+    assert not [i for i in rep.items if i["category"] == "表格跨页"]
+
+
+def test_中英双语表题不算缺题注(tmp_path, rules):
+    """中文表题在上、英文题注紧贴表格，是常见写法。
+
+    只看紧邻表格的那一段（英文题注）会误报“只有英文题注”，
+    位置串却又能往上找到中文表题——报告自相矛盾。
+    """
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("表2.1 实验试剂",),
+        ("Table 2.1 Reagents",),
+    ], add_table=True)
+    rep, _, _ = run_check(p, rules)
+    assert not any("只有英文题注" in x for x in msgs(rep, "图表缺题注")), \
+        msgs(rep, "图表缺题注")
 
 
 def test_图注跨页只提示并给位置(tmp_path, rules):
@@ -561,15 +573,140 @@ def test_图注跨页只提示并给位置(tmp_path, rules):
 def test_图题图注之间缺同页会提示(tmp_path, rules):
     """图题、英文题注、图注之间没设「与下段同页」，跨页会被拆开。"""
     p = build_docx(tmp_path / "t.docx", paragraphs=[
-        ("图3.2 差异基因的筛选和分析",),
+        ("图3.2 示例数据的筛选和分析",),
         ("Figure 3.2 Screening and analysis",),
-        ("（a）不同组之间差异基因数量；（b）火山图",),
+        ("（a）不同组之间的示例指标数量；（b）示例分布图",),
     ])
     rep, _, _ = run_check(p, rules)
     hit = [i for i in rep.items
            if i["category"] == "图注跨页" and "与下段同页" in i["msg"]]
     assert hit, "图题和图注之间的分页风险必须提示"
     assert hit[0]["loc"], "提示要带位置"
+
+
+def test_页码外观不统一会被抓到(tmp_path, rules):
+    """页码靠样式继承时也要算出有效值，不能因为页脚里没直接格式就不报。"""
+    from docx import Document
+    from conftest import add_page_number_footer
+
+    doc = Document()
+    doc.add_paragraph("正文。")
+    add_page_number_footer(doc)
+    p = tmp_path / "t.docx"
+    doc.save(p)
+
+    rep, _, _ = run_check(p, rules)
+    hit = [i for i in rep.items
+           if i["category"] == "页码" and "外观不统一" in i["msg"]]
+    assert hit, msgs(rep, "页码")
+    assert "没有居中" in hit[0]["msg"]
+    assert hit[0]["ok"] == 0 and hit[0]["total"] == 1
+
+
+def test_脚注编号和正文格式会被抓到(tmp_path, rules):
+    """样本里没有真脚注，用合成文档验证：编号和正文格式都要报。"""
+    from conftest import add_footnote_to_docx
+
+    p = build_docx(tmp_path / "t.docx", paragraphs=[("正文。",)])
+    add_footnote_to_docx(p)
+
+    rep, _, _ = run_check(p, rules)
+    hits = msgs(rep, "脚注")
+    assert any("①②③" in x for x in hits), hits
+    assert any("脚注正文格式不统一" in x for x in hits), hits
+    assert any("多余标记" in x for x in hits), hits
+
+
+def test_重复引用同一个脚注会被标为手动(tmp_path, rules):
+    """同一个 footnote id 被引用两次时，WPS 后一处只画横线没有内容。"""
+    from conftest import add_footnote_to_docx
+
+    p = build_docx(tmp_path / "t.docx", paragraphs=[("第一段。",), ("第二段。",)])
+    add_footnote_to_docx(p, dup_ref=True)
+
+    rep, _, _ = run_check(p, rules)
+    hit = [i for i in rep.items
+           if "脚注引用重复" in i["msg"]]
+    assert hit, msgs(rep, "脚注")
+    assert hit[0]["skip_fix"] is True, "重复引用不能被标成自动排版"
+
+
+def test_没有真脚注时不报脚注编号(tmp_path, rules):
+    """只有分隔线的 footnotes.xml 不算有脚注，别刷噪声。"""
+    p = build_docx(tmp_path / "t.docx", paragraphs=[("正文。",)])
+    rep, _, _ = run_check(p, rules)
+    assert not msgs(rep, "脚注")
+
+
+def test_题注编号正则从规则文件读取(rules):
+    """规则里写 numbering: chapter，检查器就该用按章编号的正则。"""
+    import copy
+
+    from check_docx import caption_patterns
+
+    pats = caption_patterns(rules)
+    assert pats["figure_zh"].match("图1.2 技术路线")
+    assert pats["table_en"].match("Table 2.3 Reagents")
+
+    # 未知值回退到 chapter，不能因为规则写错就静默改变识别行为
+    r2 = copy.deepcopy(rules)
+    r2["styles"]["figure_caption"]["numbering"] = "unknown"
+    assert caption_patterns(r2)["figure_zh"].match("图1.2 技术路线")
+
+
+def test_英文摘要标点后缺空格会被报告(tmp_path, rules):
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("ABSTRACT", None, "center"),
+        ("Growth,yield and quality increased at P<0.05 in 1,000 plants, "
+         "e.g. under drought.",),
+    ])
+    rep, _, _ = run_check(p, rules)
+    hit = msgs(rep, "英文标点")
+    assert hit, "英文摘要里 Growth,yield 缺空格应报告"
+    assert "1 处" in hit[0]
+    assert "Growth,yield" in hit[0]
+
+
+def test_英文题目实词未大写会被报告(tmp_path, rules):
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("Functional study of DemoGene1 genes in flower bud differentiation "
+         "of Examplea plantus", None, "center"),
+        ("by", None, "center"),
+        ("YU Peiyao", None, "center"),
+        ("摘  要", None, "center"),
+        ("中文摘要内容。",),
+    ])
+    rep, _, _ = run_check(p, rules)
+    hit = msgs(rep, "英文题目大小写")
+    assert hit, "study / genes 等实词小写应报告"
+    assert "study" in hit[0] and "genes" in hit[0]
+    assert "oleifera" not in hit[0], "物种拉丁名不该误报"
+
+
+def test_规范英文题目不误报(tmp_path, rules):
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("Research on the Early Growth of Examplea plantus Fruit",
+         None, "center"),
+        ("by", None, "center"),
+        ("JIANG Dong", None, "center"),
+        ("摘  要", None, "center"),
+        ("中文摘要内容。",),
+    ])
+    rep, _, _ = run_check(p, rules)
+    assert not msgs(rep, "英文题目大小写")
+
+
+def test_英文标点排在英文题目前面(tmp_path, rules):
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("Functional study of DemoGene1 genes", None, "center"),
+        ("by", None, "center"),
+        ("ABSTRACT", None, "center"),
+        ("Growth,yield increased.",),
+    ])
+    rep, _, _ = run_check(p, rules)
+    cats = [i["category"] for i in rep.items
+            if i["category"] in ("英文标点", "英文题目大小写")]
+    assert cats.index("英文标点") < cats.index("英文题目大小写")
 
 
 def _set_first_line(p, chars):
@@ -607,6 +744,26 @@ def test_封面缩进被抓到(tmp_path, rules):
     assert any("6 字符" in x for x in hits)
     fhits = msgs(rep, "封面字体")
     assert fhits and "14" in fhits[0], "作者信息字号应为四号"
+
+
+def test_封面类别领域名称也会被检查(tmp_path, rules):
+    """专业学位封面的“类别（领域）名称”也是作者信息字段，不能漏。"""
+    from docx import Document
+    from conftest import set_font
+
+    doc = Document()
+    p = doc.add_paragraph("类别（领域）名称：林  业")
+    for r in p.runs:
+        set_font(r, size_pt=12)
+    _set_first_line(p, 8)
+    doc.add_paragraph("摘  要")
+    src = tmp_path / "t.docx"
+    doc.save(src)
+
+    rep, _, _ = run_check(src, rules)
+    hits = msgs(rep, "封面缩进") + msgs(rep, "封面字体")
+    assert any("类别（领域）名称" in x for x in hits), hits
+    assert any("不自动修改" in x for x in hits), hits
 
 
 def test_原创性声明缺失或扫描页(tmp_path, rules):
@@ -721,7 +878,7 @@ def test_内容要求只在超标时显示(tmp_path, rules):
     doc = Document()
     doc.add_paragraph("参考文献")
     for i in range(3):
-        doc.add_paragraph(f"[{i + 1}] ZHANG San. A study of oil tea[J]. Journal, 2020.")
+        doc.add_paragraph(f"[{i + 1}] ZHANG San. A study of example plants[J]. Journal, 2020.")
     src2 = tmp_path / "few.docx"
     doc.save(src2)
     rep2, _, _ = run_check(src2, rules)

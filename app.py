@@ -33,7 +33,7 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 from PySide6.QtCore import Qt, QTimer                            # noqa: E402
-from PySide6.QtGui import QAction, QColor, QFont                 # noqa: E402
+from PySide6.QtGui import QAction, QColor, QFont, QIcon        # noqa: E402
 from PySide6.QtWidgets import (QAbstractItemView, QApplication,  # noqa: E402
                                QCheckBox, QComboBox, QFileDialog, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QMainWindow,
@@ -43,8 +43,13 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication,  # noqa: E402
 
 from check_docx import (FIXABLE_LABEL, MANUAL_LABEL,  # noqa: E402
                         FIX_KIND, fix_kind)
-from gui_worker import (CheckPayload, JobThread, default_rules_path,  # noqa: E402
+from gui_worker import (CheckPayload, JobThread, app_dir, default_rules_path,  # noqa: E402
                         load_rules, setup_logging, suggest_output_path)
+
+
+def app_icon_path():
+    """图标在开发目录和打包后的 _MEIPASS 里都放在 assets/ 下。"""
+    return app_dir() / "assets" / "app-icon.png"
 
 LEVEL_STYLE = {
     "error": ("错误", "#c0392b"),
@@ -137,6 +142,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(
             f"论文格式工具 v{__version__} — 中南林业科技大学硕士学位论文")
+        icon = app_icon_path()
+        if icon.exists():
+            self.setWindowIcon(QIcon(str(icon)))
         self.resize(1060, 760)
 
         self.input_path = None
@@ -172,6 +180,10 @@ class MainWindow(QMainWindow):
         info.addWidget(self.rule_label)
         switch = QPushButton("换规则文件…")
         switch.clicked.connect(self.pick_rules)
+        # 规则引擎还没完全数据驱动：大部分检查逻辑写死在代码里，换一份 YAML
+        # 并不等于换一套规则。先隐藏入口，pick_rules / rules_path 接口保留，
+        # 以后规则真的能整份替换了再放出来。
+        switch.setVisible(False)
         info.addWidget(switch)
         root.addLayout(info)
 
@@ -547,8 +559,8 @@ class MainWindow(QMainWindow):
                 f"</span></li>" for e in nk)
             head += (f"<h3 style='margin:18px 0 6px'>规范要求、本工具尚未实现"
                      f"（{len(nk)} 项）</h3>"
-                     "<p style='color:#5b6770;margin:4px 0'>这些条目写在规则文件里，"
-                     "但没有对应的检查或修正代码。列出来是为了不让人以为它们已经在查了。</p>"
+                     "<p style='color:#5b6770;margin:4px 0'>学校的规则文件还包含以下条目，"
+                     "但因技术原因本工具暂时无法进行检查，请用户手动检查甄别。</p>"
                      f"<ul style='line-height:1.5'>{items}</ul>")
         return head
 
@@ -646,6 +658,9 @@ def main():
     log_path = setup_logging()
     logging.getLogger(__name__).info("启动 论文格式工具 v%s", __version__)
     app = QApplication(sys.argv)
+    icon = app_icon_path()
+    if icon.exists():
+        app.setWindowIcon(QIcon(str(icon)))
     app.setApplicationName("论文格式工具")
     app.setApplicationVersion(__version__)
     app.setFont(QFont("Microsoft YaHei", 9))

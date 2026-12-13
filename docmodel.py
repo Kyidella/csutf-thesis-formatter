@@ -2,7 +2,7 @@
 
 为什么需要这一层：
   - python-docx 的 doc.paragraphs 只遍历 body 的直接子级，会漏掉内容控件(SDT)
-    内的段落和所有表格内的段落（实测某样本 1623 段漏掉 930 段，含整份目录）。
+    内的段落和所有表格内的段落（实测有的文档 1623 段漏掉 930 段，含整份目录）。
   - 各模块若各自解析一遍，节索引口径、段落口径就会不一致（已经踩过：
     页边距检查用 doc.sections=13，页码检查用 body.iter(sectPr)=14）。
   - 格式化器需要在解析时就知道「这段在不在引用域里」，才能避让。
@@ -22,6 +22,7 @@
 from collections import Counter
 from dataclasses import dataclass, field as dc_field
 from functools import cached_property
+import re
 import zipfile
 
 from lxml import etree
@@ -255,6 +256,58 @@ def _fonts_chain(styles, sid):
     return ea, asc
 
 
+def _effective_run_format(el, styles, chain_id, theme, defaults):
+    """一段文字的有效中文字体 / 西文字体 / 字号，以及它们来自哪一层。
+
+    正文段落和页脚页码都要用这一套口径：先看 run 级直接格式，再沿样式链
+    回退，然后主题字体，最后文档默认。两处各写一份迟早会算得不一样。
+    """
+    ea, asc, sz = _dominant_run_format(el)
+    fsrc = {}
+    if ea is not None:
+        fsrc["font_cn"] = "run"
+    if asc is not None:
+        fsrc["font_ascii"] = "run"
+    if sz is not None:
+        fsrc["size_pt"] = "run"
+    if ea is None or asc is None:
+        cea, casc = _fonts_chain(styles, chain_id)
+        if ea is None and cea is not None:
+            ea, fsrc["font_cn"] = cea, "style"
+        if asc is None and casc is not None:
+            asc, fsrc["font_ascii"] = casc, "style"
+    if sz is None:
+        sz_style = _from_styles(styles, chain_id, _sz)
+        if sz_style is not None:
+            sz, fsrc["size_pt"] = sz_style, "style"
+    # 主题字体引用（w:asciiTheme="minorHAnsi" 这类）。
+    # 注意：rFonts 在 run 里，不在 w:p 的直接子级（w:p 下面只有 pPr）。
+    if ea is None or asc is None:
+        rf = None
+        for r in el.findall(f"{W}r"):
+            rf = r.find(f"{W}rPr/{W}rFonts")
+            if rf is not None:
+                break
+        if rf is None:
+            for info in _chain(styles, chain_id):
+                rf = info["element"].find(f"{W}rPr/{W}rFonts")
+                if rf is not None:
+                    break
+        tea, tasc = _theme_font(theme, rf)
+        if ea is None and tea is not None:
+            ea, fsrc["font_cn"] = tea, "theme"
+        if asc is None and tasc is not None:
+            asc, fsrc["font_ascii"] = tasc, "theme"
+    # 最后一层：文档级默认
+    if ea is None and defaults.get("font_cn") is not None:
+        ea, fsrc["font_cn"] = defaults["font_cn"], "default"
+    if asc is None and defaults.get("font_ascii") is not None:
+        asc, fsrc["font_ascii"] = defaults["font_ascii"], "default"
+    if sz is None and defaults.get("size_pt") is not None:
+        sz, fsrc["size_pt"] = defaults["size_pt"], "default"
+    return ea, asc, sz, fsrc
+
+
 # --------------------------------------------------------------------------
 # 段落级有效格式
 # --------------------------------------------------------------------------
@@ -463,6 +516,12 @@ class Doc:
     stats: dict
     styles: dict
     root: object = None       # document.xml 的根元素，供格式化器回写
+    footer_roots: dict = dc_field(default_factory=dict)
+    # 页脚里含 PAGE 域的段落及其有效外观，供页码检查和自动排版共用
+    page_numbers: list = dc_field(default_factory=list)
+    footnotes_root: object = None
+    # 真正的脚注正文段落（不含分隔线），携带有效格式
+    footnote_paras: list = dc_field(default_factory=list)
 
     @cached_property
     def by_style(self):
@@ -500,6 +559,88 @@ def _walk(el, out, state):
             state["in_sdt"] -= 1
         elif tag in ("tr", "tc", "sdtContent"):
             _walk(child, out, state)
+
+
+PAGE_FIELD = re.compile(r"\bPAGE\b")
+
+
+def _is_page_number_para(p):
+    """这一段里有 PAGE 域吗（NUMPAGES / SECTIONPAGES 不算）。"""
+    for node in p.iter(f"{W}instrText"):
+        if PAGE_FIELD.search(node.text or ""):
+            return True
+    for node in p.iter(f"{W}fldSimple"):
+        if PAGE_FIELD.search(node.get(f"{W}instr") or ""):
+            return True
+    return False
+
+
+def _load_footer_pages(z, styles, default_id, defaults, theme):
+    """读所有页脚部件，挑出页码段落并算清有效外观。
+
+    页码的字体字号通常不写在页脚里，而是由名为 “footer” 的段落样式继承。
+    不把样式链算出来，检查器就会把“样式其实已经写对了”误报成问题。
+    """
+    roots, infos = {}, []
+    for name in z.namelist():
+        if not re.fullmatch(r"word/footer\d+\.xml", name):
+            continue
+        root = etree.fromstring(z.read(name))
+        roots[name] = root
+        for p in root.iter(f"{W}p"):
+            if not _is_page_number_para(p):
+                continue
+            ppr = p.find(f"{W}pPr")
+            style_el = ppr.find(f"{W}pStyle") if ppr is not None else None
+            sid = style_el.get(f"{W}val") if style_el is not None else default_id
+            metrics, _ = _merge_metrics(styles, sid, ppr)
+            _ea, asc, sz, _fsrc = _effective_run_format(
+                p, styles, sid, theme, defaults)
+            border = (ppr is not None and ppr.find(f"{W}pBdr") is not None) or bool(
+                _from_styles(styles, sid,
+                             lambda el: el.find(f"{W}pPr/{W}pBdr") is not None))
+            infos.append({
+                "part": name,
+                "element": p,
+                "align": metrics.get("align"),
+                "font_ascii": asc,
+                "size_pt": sz,
+                "border": border,
+            })
+    return roots, infos
+
+
+def _load_footnotes(z, styles, default_id, defaults, theme):
+    """读 footnotes.xml；分隔线（type=separator 等）不算脚注正文。
+
+    脚注正文段落常常没有 pStyle，直接继承 Normal，所以有效格式要按样式链算，
+    否则会把“继承来的 12 磅”误报成“没设置”。
+    """
+    if "word/footnotes.xml" not in z.namelist():
+        return None, []
+    root = etree.fromstring(z.read("word/footnotes.xml"))
+    infos = []
+    for fn in root.findall(f"{W}footnote"):
+        if fn.get(f"{W}type") in ("separator", "continuationSeparator",
+                                  "continuationNotice"):
+            continue
+        for p in fn.iter(f"{W}p"):
+            ppr = p.find(f"{W}pPr")
+            style_el = ppr.find(f"{W}pStyle") if ppr is not None else None
+            sid = style_el.get(f"{W}val") if style_el is not None else default_id
+            metrics, _ = _merge_metrics(styles, sid, ppr)
+            ea, asc, sz, _fsrc = _effective_run_format(
+                p, styles, sid, theme, defaults)
+            infos.append({
+                "element": p,
+                "style_id": sid,
+                "pformat": metrics,
+                "font_cn": ea,
+                "font_ascii": asc,
+                "size_pt": sz,
+                "text": _text_of(p).strip(),
+            })
+    return root, infos
 
 
 def load(path):
@@ -541,52 +682,9 @@ def load(path):
                     fields.append((i, m))
                     break
 
-        # 有效字体/字号：run 级（加权众数）→ 样式链。
-        # eastAsia 与 ascii 分别回退——混在一起会漏判西文字体。
-        ea, asc, sz = _dominant_run_format(el)
-        fsrc = {}
-        if ea is not None:
-            fsrc["font_cn"] = "run"
-        if asc is not None:
-            fsrc["font_ascii"] = "run"
-        if sz is not None:
-            fsrc["size_pt"] = "run"
-        if ea is None or asc is None:
-            cea, casc = _fonts_chain(styles, chain_id)
-            if ea is None and cea is not None:
-                ea, fsrc["font_cn"] = cea, "style"
-            if asc is None and casc is not None:
-                asc, fsrc["font_ascii"] = casc, "style"
-        if sz is None:
-            sz_style = _from_styles(styles, chain_id, _sz)
-            if sz_style is not None:
-                sz, fsrc["size_pt"] = sz_style, "style"
-        # 主题字体引用（w:asciiTheme="minorHAnsi" 这类）。
-        # 注意：rFonts 在 run 里，不在 w:p 的直接子级（w:p 下面只有 pPr）。
-        if ea is None or asc is None:
-            rf = None
-            for r in el.findall(f"{W}r"):
-                rf = r.find(f"{W}rPr/{W}rFonts")
-                if rf is not None:
-                    break
-            if rf is None:
-                for info in _chain(styles, chain_id):
-                    rf = info["element"].find(f"{W}rPr/{W}rFonts")
-                    if rf is not None:
-                        break
-            tea, tasc = _theme_font(theme, rf)
-            if ea is None and tea is not None:
-                ea, fsrc["font_cn"] = tea, "theme"
-            if asc is None and tasc is not None:
-                asc, fsrc["font_ascii"] = tasc, "theme"
-        # 最后一层：文档级默认
-        if ea is None and defaults.get("font_cn") is not None:
-            ea, fsrc["font_cn"] = defaults["font_cn"], "default"
-        if asc is None and defaults.get("font_ascii") is not None:
-            asc, fsrc["font_ascii"] = defaults["font_ascii"], "default"
-        if sz is None and defaults.get("size_pt") is not None:
-            sz, fsrc["size_pt"] = defaults["size_pt"], "default"
-
+        # 有效字体/字号：run 级（加权众数）→ 样式链 → 主题 → 文档默认。
+        ea, asc, sz, fsrc = _effective_run_format(
+            el, styles, chain_id, theme, defaults)
         pformat, psrc = _merge_metrics(styles, chain_id, ppr)
         pformat["font_cn"], pformat["font_ascii"], pformat["size_pt"] = ea, asc, sz
         psrc.update(fsrc)
@@ -652,6 +750,11 @@ def load(path):
             starts_at=section_first[k] if k < len(section_first) else 0,
         ))
 
+    footer_roots, page_numbers = _load_footer_pages(
+        z, styles, default_style, defaults, theme)
+    footnotes_root, footnote_paras = _load_footnotes(
+        z, styles, default_style, defaults, theme)
+
     stats = {
         "paragraphs_total": len(paragraphs),
         "paragraphs_body": len(body_paragraphs),
@@ -663,7 +766,9 @@ def load(path):
     }
     return Doc(path=path, paragraphs=paragraphs, body_paragraphs=body_paragraphs,
                sections=sections, fields=fields, stats=stats, styles=styles,
-               root=root)
+               root=root, footer_roots=footer_roots,
+               page_numbers=page_numbers, footnotes_root=footnotes_root,
+               footnote_paras=footnote_paras)
 
 
 if __name__ == "__main__":

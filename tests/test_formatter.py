@@ -222,7 +222,7 @@ def pstyles(path):
 def test_段落被指向规范样式(tmp_path, rules):
     src = build_docx(tmp_path / "a.docx", paragraphs=[
         ("摘  要", None, "center", "黑体", "Times New Roman", 18),
-        ("本文研究了油茶果实的滞育机制。", None, None, "宋体", "Times New Roman", 12),
+        ("本文研究了示例植物的生长机制。", None, None, "宋体", "Times New Roman", 12),
     ])
     dst = tmp_path / "b.docx"
     changes, _, style_map, stat = apply(src, rules, dst)
@@ -285,7 +285,7 @@ def test_冲突的直接格式被清除(tmp_path, rules):
 def test_斜体等语义格式不被清除(tmp_path, rules):
     """只清我们管的属性；加粗、斜体、上下标有语义，必须留着。"""
     doc = Document()
-    p = doc.add_paragraph("本文研究了油茶果实（*Camellia oleifera*）的滞育。")
+    p = doc.add_paragraph("本文研究了示例植物（*Examplea plantus*）的生长。")
     for r in p.runs:
         pass
     r = p.add_run("斜体术语")
@@ -347,7 +347,7 @@ from conftest import add_fake_image as add_inline_image
 def test_图片段落不套正文样式(tmp_path, rules):
     """正文样式带着"固定行距 20 磅"，会把嵌入型图片裁掉。
 
-    实测：某样本论文 31 张内嵌图在完整排版输出里全被套上了固定行距。
+    实测：某份论文 31 张内嵌图在完整排版输出里全被套上了固定行距。
     这里是回归测试——图片段落必须原样不动。
     """
     src = build_docx(tmp_path / "a.docx", paragraphs=[
@@ -428,12 +428,80 @@ def test_有的章节不会被报成缺失(tmp_path, rules):
     for have in ("摘要", "目录", "参考文献", "致谢"):
         assert have not in stat["missing_sections"], f"{have} 明明有，却被报成缺失"
     # 没给的那些仍然要报，而且说明里要点名
-    assert "附录A" in stat["missing_sections"]
-    assert any("附录A" in n for n in notes)
+    assert "附录" in stat["missing_sections"]
+    assert any("附录" in n for n in notes)
+
+
+def test_单附录只写附录不算缺失(tmp_path, rules):
+    """只有一篇附录时规范允许直接写“附录”，不写“附录A”。"""
+    src = build_docx(tmp_path / "a.docx", paragraphs=[
+        ("附录", None, "center", "黑体", "Times New Roman", 16),
+    ])
+    _, _, _, stat = apply(src, rules, tmp_path / "b.docx")
+    assert "附录" not in stat["missing_sections"]
+
+
+def test_页码外观会被自动改好(tmp_path, rules):
+    """页脚是独立部件，排版器要能回写它，且只改页码段落。"""
+    from check_docx import run_check
+    from conftest import add_page_number_footer
+    from docmodel import load
+
+    doc = Document()
+    doc.add_paragraph("正文。")
+    add_page_number_footer(doc)
+    src = tmp_path / "a.docx"
+    doc.save(src)
+    dst = tmp_path / "b.docx"
+    apply(src, rules, dst)
+
+    infos = load(dst).page_numbers
+    assert infos, "页码域在回写后丢了"
+    for info in infos:
+        assert info["align"] == "center"
+        assert info["font_ascii"] == "Times New Roman"
+        assert info["size_pt"] == 9.0
+        assert not info["border"]
+
+    rep, _, _ = run_check(dst, rules)
+    assert not [i for i in rep.items
+                if i["category"] == "页码" and "外观不统一" in i["msg"]]
+
+
+def test_脚注会被自动改好(tmp_path, rules):
+    """脚注编号写进 sectPr，正文套「脚注」样式并清掉直接格式。"""
+    from check_docx import run_check
+    from conftest import add_footnote_to_docx
+    from docmodel import load
+
+    p = build_docx(tmp_path / "a.docx", paragraphs=[("正文。",)])
+    add_footnote_to_docx(p)
+    dst = tmp_path / "b.docx"
+    apply(p, rules, dst)
+
+    d = load(dst)
+    assert len(d.footnote_paras) == 2, "两段脚注正文都该保留"
+    refs = list(d.footnotes_root.iter(qn("w:footnoteRef")))
+    assert len(refs) == 1, "多段落脚注只有第一段该保留编号标记"
+    for info in d.footnote_paras:
+        assert info["font_cn"] == "宋体"
+        assert info["font_ascii"] == "Times New Roman"
+        assert info["size_pt"] == 9.0
+        pf = info["pformat"]
+        assert (pf.get("align") or "left") == "left"
+        assert (pf.get("first_line_chars") or 0) == 0
+        ls = pf.get("line_spacing")
+        assert not ls or (ls[0] == "multiple" and abs(ls[1] - 1.0) < 0.05)
+    for sec in d.sections:
+        assert sec.footnote_fmt == "decimalEnclosedCircle"
+        assert sec.footnote_restart == "eachPage"
+
+    rep, _, _ = run_check(dst, rules)
+    assert not [i for i in rep.items if i["category"] == "脚注"]
 
 
 def test_图片和文字同段时仍然排版_但行距被钉成单倍(tmp_path, rules):
-    """图片锚在标题/题注里时，整段跳过会把标题也跳过（用户实测"3.3 没排上"）。
+    """图片锚在标题/题注里时，整段跳过会把标题也跳过（用户实测"某个二级标题没排上"）。
 
     改成：有文字的照常排版，只把行距钉成单倍防裁图。
     """
@@ -620,12 +688,12 @@ def test_英文题注按题注样式居中(tmp_path, rules):
 def test_标题与图片之间的空段也设同页(tmp_path, rules):
     """标题和图片之间隔着空段时，Word 的 keepNext 只拴住空段，图片仍会跑。
 
-    1.4 技术路线、4.3.2 都是这个结构。空段必须一起拴上。
+    1.4 研究方法这类“标题 + 空段 + 图片”的结构，空段必须一起拴上。
     """
     from conftest import add_fake_image
 
     doc = Document()
-    doc.add_paragraph("1.4 技术路线", style="Heading 2")
+    doc.add_paragraph("1.4 研究方法", style="Heading 2")
     doc.add_paragraph("")
     pic = doc.add_paragraph("")
     add_fake_image(pic)
@@ -654,7 +722,7 @@ def test_保留eastAsia提示避免引号变西文(tmp_path, rules):
 
     doc = Document()
     p = doc.add_paragraph()
-    r = p.add_run("“油茶”")
+    r = p.add_run("“示例植物”")
     rpr = r._element.get_or_add_rPr()
     rf = OxmlElement("w:rFonts")
     rf.set(qn("w:hint"), "eastAsia")
@@ -668,7 +736,7 @@ def test_保留eastAsia提示避免引号变西文(tmp_path, rules):
     root = etree.fromstring(zipfile.ZipFile(dst).read("word/document.xml"))
     for run in root.iter(f"{W}r"):
         t = "".join(x.text or "" for x in run.iter(f"{W}t"))
-        if "“油茶”" in t:
+        if "“示例植物”" in t:
             fonts = run.find(f"{W}rPr/{W}rFonts")
             assert fonts is not None, "hint 必须保留"
             assert fonts.get(f"{W}hint") == "eastAsia"
@@ -735,7 +803,8 @@ def test_致谢落款保持右对齐(tmp_path, rules):
         assert p.style_id is None, f"{text} 不应被套正文样式"
 
 
-def test_封面缩进被修正(tmp_path, rules):
+def test_封面只检查不修改(tmp_path, rules):
+    """封面版式差异大，改字号/缩进容易把文字挤到下一行，所以只报告。"""
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH
 
@@ -769,10 +838,10 @@ def test_封面缩进被修正(tmp_path, rules):
     label = next(x for x in d.paragraphs if x.text.startswith("分类号"))
     title = next(x for x in d.paragraphs if x.text.strip() == "硕士学术学位论文")
     field = next(x for x in d.paragraphs if x.text.strip().startswith("作 者"))
-    assert label.pformat.get("first_line_chars") == 0
-    assert title.pformat.get("first_line_chars") == 0
-    assert field.pformat.get("first_line_chars") == 6
-    assert abs(field.size_pt - 14.0) < 0.01, "作者信息字号应改为四号"
+    assert label.pformat.get("first_line_chars") == 3, "分类号缩进不该被改"
+    assert title.pformat.get("first_line_chars") == 2, "封面标题缩进不该被改"
+    assert field.pformat.get("first_line_chars") == 8, "作者信息缩进不该被改"
+    assert abs(field.size_pt - 12.0) < 0.01, "作者信息字号不该被改"
 
 
 def test_图片和图题之间补同页(tmp_path, rules):

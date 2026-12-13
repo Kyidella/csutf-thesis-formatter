@@ -574,6 +574,7 @@ word_styles:
   appendix_title:      { name: "附录标题",      builtin: false }
   ack_title:           { name: "致谢标题",      builtin: false }
   ack_body:            { name: "致谢正文",      builtin: false }
+  footnote:            { name: "脚注",          builtin: false }
 
 # ---------------------------------------------------------------------------
 # 异常字符
@@ -644,8 +645,9 @@ required_sections:
   - {key: body_chapters,    label: 正文（绪论起）, style: heading1}
   - {key: conclusion,       label: 结论,           style: heading1}
   - {key: references,       label: 参考文献,       style: reference_title}
-  - {key: appendix_a,       label: 附录A,          style: appendix_title}
-  - {key: appendix_b,       label: 附录B,          style: appendix_title}
+  # 只有一篇附录时，规范允许只写“附录”，不写“附录A”；有 A/B 时按 A/B 写。
+  # 所以这里只要求“附录”出现，不单独要求附录B。
+  - {key: appendix_a,       label: 附录,           style: appendix_title}
   - {key: acknowledgment,   label: 致谢,           style: ack_title}
 
 # 原创性声明 / 版权使用授权书（学校模板：黑体 22 磅、居中、加粗、无缩进）
@@ -699,29 +701,16 @@ fallback:
 # ---------------------------------------------------------------------------
 not_implemented:
   keys:
-    # ---- 页码的外观（位置/字体用了哪条，编码见 formatter.plan_numbering）----
-    - key: pagination.position
-      desc: 页码在页脚居中
-      why: 页脚内容在 footer1.xml 里，还没解析
-    - key: pagination.font_en
-      desc: 页码用 Times New Roman
-      why: 同上
-    - key: pagination.size_pt
-      desc: 页码小五（9pt）
-      why: 同上
-    - key: pagination.decorate
-      desc: 页码两侧不加修饰线
-      why: 同上
     # ---- 整块没做的 ----
     - key: styles.cover_*
-      desc: 封面全部字段的字体/字号/对齐（缩进和作者信息字号已做）
-      why: 1 号/2 号封面版式不同，整块套样式容易改坏；目前只做缩进和作者字号
+      desc: 封面全部字段的字体/字号/对齐（缩进和作者信息字号已检查）
+      why: 只支持检查。建议直接使用学校发放的模板文件封面。
     - key: styles.citation.*
       desc: 引用标注用半角中括号 [n]、Times New Roman、上标
-      why: 这些字落在 Zotero 引用域里，域内内容一律不改
+      why: 这些字落在 Zotero 引用域里，域内内容不便检查，建议手动检查。
     - key: styles.equation.*
       desc: 公式分章编号、编号右对齐、加括号、1.5 倍行距
-      why: .docx 里公式多为 OMML 对象，没解析
+      why: .docx 里公式多为 OMML 对象，难以解析
     - key: styles.subfigure.*
       desc: 分图按 a) b) c) 编号，分图名在分图下方、主图名在所有分图下方
       why: 要判断图片与题注的相邻关系，还没有这层逻辑
@@ -731,20 +720,8 @@ not_implemented:
     # ---- 一类一类的 ----
     - key: styles.table_continued.format
       desc: 续表重复表编号（“续表2.1”）并重复表头
-      why: 表头重复已检查（缺了会提示手动设置）；“续表”编号行仍未做
-    - key: styles.*.numbering
-      desc: 图表按章编号（图1.1 / 表2.2）
-      why: 检查器按这个格式写死了正则，规则值本身没读
+      why: docx 里没有分页信息，判断不了表格实际是否跨页；逐张表提示只会制造噪声，整项不查
     # ---- 审计发现、原先没登记的缺口 ----
-    - key: styles.footnote.*
-      desc: 脚注字体/字号/左对齐/单倍行距
-      why: 目前只查了脚注编号格式和每页重编，正文样式没查
-    - key: styles.cover_en_title.capitalization
-      desc: 英文题目每个实词首字母大写
-      why: 需要英文分词和大小写规则，还没做
-    - key: styles.abstract_en_body.punct_space
-      desc: 英文摘要标点符号后有一个半角空格
-      why: 还没查
     - key: layout.no_large_blank
       desc: 非章节末尾底部不要留大片空白
       why: 必须渲染后才能判断，.docx 里没有分页信息

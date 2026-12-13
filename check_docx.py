@@ -16,7 +16,8 @@ from collections import Counter
 import yaml
 from lxml import etree
 
-from classifier import NUM_PATTERNS, classify, cover_kind
+from classifier import (CAPTION_PATTERNS, COVER_FIELD_LABELS, NUM_PATTERNS,
+                        classify, cover_kind)
 from docmodel import W, has_drawing, has_inline_drawing, load, stage
 from textfix import caption_gap_pos, punct_fixes
 
@@ -139,8 +140,8 @@ TITLE_KEYS = {"heading1", "heading2", "heading3", "heading4",
 # 没登记的按"需人工修改"处理——宁可说保守，也别让人以为会自动修。
 #
 # 这个映射是被一次审查逼出来的：脚注编号检查器报 warn，格式化器里却根本没有
-# 写 footnotePr 的代码（"脚注" 这个词只在 docmodel 的读取侧出现）。报告里看不出来，
-# 看的人会以为它会自己修好。
+# 写 footnotePr 的代码。现在脚注编号和正文格式都会自动改；这段历史留着提醒：
+# 报告里写"能自动改"，代码里就必须真有那段。
 FIX_KIND = {
     # 改 w:sectPr
     "页边距": "文档级",
@@ -159,8 +160,9 @@ FIX_KIND = {
     "对齐": "样式级",
     # 改样式里的 keepNext / keepLines（规范未明写，老师的常见要求）
     "跨页保护": "样式级",
-    "封面缩进": "样式级",
-    "封面字体": "样式级",
+    # 封面只报告，不自动修改：版式差异大，改字号/缩进容易把文字挤到下一行
+    "封面缩进": None,
+    "封面字体": None,
     # 改 w:t 里的字
     "图题格式": "文本级",
     "表题格式": "文本级",
@@ -168,15 +170,16 @@ FIX_KIND = {
     "异常字符": "文本级",
     "字符混用": "文本级",
     # 内容问题，改了等于替作者做决定，一律不自动修
-    "脚注": None,
+    "脚注": "样式级",
+    # 外文检查：只报告，不自动改（涉及语义和术语）
+    "英文标点": None,
+    "英文题目大小写": None,
     "标题与正文同段": None,
     "缺失章节": None,
     "中英题注不符": None,
     "编号顺序": None,
     "关键词": None,
     "字数": None,
-    # 表格跨页：涉及“哪一行算表头”，不替用户判断，只给位置和提示
-    "表格跨页": None,
     # 图注跨页：用户明确要求只提示，手动在 WPS 里改
     "图注跨页": None,
     # 声明页与图表题注：内容/版式问题，不自动改
@@ -359,15 +362,162 @@ def check_page_numbering(doc, rules, rep):
         rep.add("warn", "页码", "未检测到大写罗马数字页码"
                 "（规范：摘要到目录用 I,II,III）")
 
-    fn = rules["styles"]["footnote"].get("marker_style")
-    any_sec = doc.sections[0] if doc.sections else None
-    fmt = next((s.footnote_fmt for s in doc.sections if s.footnote_fmt), None)
-    rst = next((s.footnote_restart for s in doc.sections if s.footnote_restart), None)
-    if fn == "circled":
-        if fmt != "decimalEnclosedCircle":
-            rep.add("warn", "脚注", f"规范要求脚注用 ①②③ 编号，实际 numFmt={fmt or '未设置'}")
-        if rst != "eachPage":
-            rep.add("warn", "脚注", f"规范要求脚注每页重新编号，实际 numRestart={rst or '未设置'}")
+    check_page_number_look(doc, rules, rep)
+    if getattr(doc, "footnote_paras", None):
+        check_footnote_refs(doc, rep)
+        check_footnote_marks(doc, rep)
+        check_footnote_numbering(doc, rules, rep)
+        check_footnote_look(doc, rules, rep)
+
+
+def check_page_number_look(doc, rules, rep):
+    """页脚里页码的居中 / 西文字体 / 字号 / 修饰线。
+
+    页码外观通常全写在名为 footer 的段落样式里，所以要从样式链算有效值；
+    只看页脚里有没有直接格式会把“样式已经写对”的稿子误报成问题。
+    """
+    infos = getattr(doc, "page_numbers", [])
+    if not infos:
+        rep.add("info", "页码",
+                "页脚里没有找到可识别的页码域（PAGE），页码外观无法检查")
+        return
+
+    pag = rules.get("pagination") or {}
+    want_center = pag.get("position") == "bottom-center"
+    want_font = pag.get("font_en")
+    want_size = pag.get("size_pt")
+    no_decorate = pag.get("decorate") == "none"
+
+    def issues(info):
+        out = []
+        if want_center and info["align"] != "center":
+            out.append("没有居中")
+        if want_font and (info["font_ascii"] or "") != want_font:
+            out.append("西文字体不是 " + want_font)
+        if want_size and (info["size_pt"] is None
+                          or abs(info["size_pt"] - want_size) > 0.05):
+            out.append(f"字号不是 {want_size:g} 磅")
+        if info["border"] and no_decorate:
+            out.append("带修饰线")
+        return out
+
+    bad = [(i, issues(i)) for i in infos]
+    bad = [(i, e) for i, e in bad if e]
+    if not bad:
+        return
+    counter = Counter()
+    for _i, errs in bad:
+        counter.update(errs)
+    detail = "、".join(f"{n} 个{c}" for c, n in counter.items())
+    rep.add("warn", "页码",
+            f"页码外观不统一：{detail}。自动排版会统一为页脚居中、"
+            f"{want_font or 'Times New Roman'}、{want_size or 9:g} 磅、不加修饰线。",
+            loc="页脚", ok=len(infos) - len(bad), total=len(infos))
+
+
+def check_footnote_refs(doc, rep):
+    """正文里同一个脚注 id 被引用多次。
+
+    Word/WPS 的脚注是一条引用对应一条注释；重复引用同一个 id 时，
+    后一处会在页脚画出分隔线但没有内容。这不是孤行/寡行，改段落属性没用。
+    """
+    ids = [r.get(f"{W}id") for r in doc.root.iter(f"{W}footnoteReference")]
+    dup = {i: n for i, n in Counter(ids).items() if n > 1}
+    if not dup:
+        return
+    detail = "、".join(f"脚注 id={i} 被引用 {n} 次" for i, n in dup.items())
+    rep.add("warn", "脚注",
+            f"脚注引用重复：{detail}。同一个脚注只能有一个引用标记，"
+            "重复引用会让后一处只显示空脚注线。请复制成两条脚注，"
+            "或把重复的标记删掉、改用交叉引用。",
+            loc="正文", skip_fix=True)
+
+
+def check_footnote_marks(doc, rep):
+    """多段落脚注只有第一段该带编号标记。"""
+    root = getattr(doc, "footnotes_root", None)
+    if root is None:
+        return
+    extra = 0
+    for fn in root.findall(f"{W}footnote"):
+        if fn.get(f"{W}type") in ("separator", "continuationSeparator",
+                                  "continuationNotice"):
+            continue
+        refs = list(fn.iter(f"{W}footnoteRef"))
+        extra += max(0, len(refs) - 1)
+    if extra:
+        rep.add("warn", "脚注",
+                f"{extra} 处多段落脚注的后续段落也带了编号标记，"
+                "会把一条脚注显示成多个“1”。自动排版会删掉多余标记，"
+                "只保留第一段的编号。")
+
+
+def check_footnote_numbering(doc, rules, rep):
+    """脚注编号：①②③，每页重新编号。没有真实脚注时调用方不会进来。"""
+    rule = rules["styles"]["footnote"]
+    if rule.get("marker_style") != "circled":
+        return
+    bad_fmt = [s.index for s in doc.sections
+               if s.footnote_fmt != "decimalEnclosedCircle"]
+    bad_rst = [s.index for s in doc.sections
+               if s.footnote_restart != "eachPage"]
+    if not bad_fmt and not bad_rst:
+        return
+    parts = []
+    if bad_fmt:
+        parts.append(f"{len(bad_fmt)} 个节的编号不是 ①②③")
+    if bad_rst:
+        parts.append(f"{len(bad_rst)} 个节没有每页重新编号")
+    secs = bad_fmt or bad_rst
+    where = "、".join(str(i) for i in secs[:4]) + (" 等" if len(secs) > 4 else "")
+    rep.add("warn", "脚注", "；".join(parts) + "。自动排版会补上。",
+            loc=f"节 {where}")
+
+
+def check_footnote_look(doc, rules, rep):
+    """脚注正文：宋体 / Times New Roman / 小五 / 左对齐 / 单倍行距。"""
+    rule = rules["styles"]["footnote"]
+    want_cn, want_en = rule.get("font_cn"), rule.get("font_en")
+    want_size, want_align = rule.get("size_pt"), rule.get("align")
+    want_single = (rule.get("line_spacing") or {}).get("type") == "single"
+
+    counter = Counter()
+    first = None
+    for info in doc.footnote_paras:
+        pf = info["pformat"]
+        bad = []
+        if want_cn and info["font_cn"] != want_cn:
+            bad.append(f"中文字体不是 {want_cn}")
+        if want_en and info["font_ascii"] != want_en:
+            bad.append(f"西文字体不是 {want_en}")
+        if want_size and (info["size_pt"] is None
+                          or abs(info["size_pt"] - want_size) > 0.05):
+            bad.append(f"字号不是 {want_size:g} 磅")
+        if want_align and (pf.get("align") or "left") != want_align:
+            bad.append("没有左对齐")
+        if (pf.get("first_line_chars") or 0) != 0 or (pf.get("first_line_pt") or 0) != 0:
+            bad.append("有首行缩进")
+        ls = pf.get("line_spacing")
+        if want_single and ls and not (ls[0] == "multiple"
+                                       and abs(ls[1] - 1.0) < 0.05):
+            bad.append("行距不是单倍")
+        for key, label in (("space_before", "段前不为 0"),
+                           ("space_after", "段后不为 0")):
+            v = pf.get(key)
+            if v and v[1] != 0:
+                bad.append(label)
+        if bad:
+            counter.update(bad)
+            first = first or info
+
+    if not counter:
+        return
+    detail = "、".join(f"{n} 段{c}" for c, n in counter.items())
+    where = (first.get("text") or "")[:16] if first else ""
+    rep.add("warn", "脚注",
+            f"脚注正文格式不统一：{detail}。自动排版会统一为"
+            f"{want_cn}/{want_en}/{want_size:g} 磅/左对齐/单倍行距。",
+            loc=f"脚注：{where}" if where else "脚注")
 
 
 # --------------------------------------------------------------------------
@@ -400,10 +550,24 @@ def check_sections(doc, rules, rep):
         rep.add("warn", "缺失章节", f"未检测到“{label}”", loc=label)
 
 
-PAT_FIG = re.compile(r"^\s*图\s*(\d+)[.\-–](\d+)")
-PAT_TAB = re.compile(r"^\s*表\s*(\d+)[.\-–](\d+)")
-PAT_FIG_EN = re.compile(r"^\s*Fig(?:ure)?\.?\s*(\d+)[.\-–](\d+)", re.I)
-PAT_TAB_EN = re.compile(r"^\s*Tab(?:le)?\.?\s*(\d+)[.\-–](\d+)", re.I)
+def caption_patterns(rules):
+    """按规则文件里的 styles.*.numbering 选图表题注正则。
+
+    目前只实现按章编号（图1.1 / 表2.2）。以后加连续编号，在
+    classifier.CAPTION_PATTERNS 里补一组即可；未知值回退到 chapter，
+    避免规则写错时静默改变识别行为。
+    """
+    styles = rules.get("styles") or {}
+    fig = (styles.get("figure_caption") or {}).get("numbering") or "chapter"
+    tab = (styles.get("table_caption") or {}).get("numbering") or "chapter"
+    fig_p = CAPTION_PATTERNS.get(fig, CAPTION_PATTERNS["chapter"])
+    tab_p = CAPTION_PATTERNS.get(tab, CAPTION_PATTERNS["chapter"])
+    return {
+        "figure_zh": fig_p["figure_zh"],
+        "figure_en": fig_p["figure_en"],
+        "table_zh": tab_p["table_zh"],
+        "table_en": tab_p["table_en"],
+    }
 
 
 NEWLINE = chr(10)      # 软回车（w:br）在段落文本里就是一个换行符
@@ -444,30 +608,39 @@ def check_merged_headings(rows, rep):
             loc=where + (" 等" if len(bad) > 4 else ""))
 
 
-def _table_anchor(tbl):
-    """给表格找个能在 WPS 里搜到的位置：优先中文表题，其次英文表题，
-    再次紧邻的上一段文字，最后首行首格。"""
+def _texts_before_table(tbl, limit=4):
+    """表格上方紧邻的非空段落文字，从近到远、最多 limit 段，遇非段落元素即停。
+
+    双语题注是常见写法：中文表题在上、英文题注贴着表格。只看紧邻的一段
+    会把这种表误判成“只有英文题注”，所以检查题注和找位置都用这一份。
+    """
+    out = []
     prev = tbl.getprevious()
-    near, en = [], None
     steps = 0
-    while prev is not None and steps < 4:
+    while prev is not None and steps < limit:
         if etree.QName(prev).localname != "p":
             break
         txt = " ".join(
             "".join(t.text or "" for t in prev.iter(f"{W}t")).split())
         if txt:
-            if PAT_TAB.match(txt):
-                return txt            # 中文表题最理想
-            if PAT_TAB_EN.match(txt):
-                en = en or txt        # 英文表题先记着，中文可能还在上一段
-            else:
-                near.append(txt)
+            out.append(txt)
         prev = prev.getprevious()
         steps += 1
-    if en:
-        return en
-    if near:
-        return near[0]
+    return out
+
+
+def _table_anchor(tbl, pats):
+    """给表格找个能在 WPS 里搜到的位置：优先中文表题，其次英文表题，
+    再次紧邻的上一段文字，最后首行首格。"""
+    texts = _texts_before_table(tbl)
+    for txt in texts:
+        if pats["table_zh"].match(txt):
+            return txt            # 中文表题最理想
+    for txt in texts:
+        if pats["table_en"].match(txt):
+            return txt
+    if texts:
+        return texts[0]
     tr = tbl.find(f"{W}tr")
     tc = tr.find(f"{W}tc") if tr is not None else None
     if tc is not None:
@@ -479,8 +652,11 @@ def check_pagination(doc, rows, rules, rep):
     """跨页相关的结构检查。
 
     docx 里没有“第几页”，自动分页要渲染后才知道。这里查的是可控的结构属性：
-    标题有没有设「与下段同页 / 段中不分页」，表格行有没有禁止跨页断行、
-    首行有没有设重复表头。缺了这些，跨页时就会出问题。
+    标题有没有设「与下段同页 / 段中不分页」，图题/图注之间有没有设同页。
+
+    表格的「重复标题行／禁止行跨页断行」不再逐张提示：一份论文几十张表，
+    绝大多数根本不会跨页，而 docx 又判断不了真实分页；按表格属性一律报警
+    只会制造噪声，反而把真问题淹掉。这一项记在规则文件的 not_implemented 里。
     """
     guard = rules.get("pagination_guard") or {}
     if guard.get("heading_keep", True):
@@ -510,9 +686,10 @@ def check_pagination(doc, rows, rules, rep):
     # 图题、图注、表题、表注通常是一组。段与段之间没设「与下段同页」，
     # 分页时就会从中间断开（用户实测：图注和图题分到了两页）。
     # 长图注自己也需要「段中不分页」，否则会被切成两半。
-    # 两项合并成一条提示，避免每张图报三四条。
+    # 汇总成一条提示：一份论文几十组图，逐组报会把完整清单淹掉。
     fig_keys = {"figure_caption", "figure_note", "table_caption", "table_note"}
     run = []
+    groups = []
 
     def flush_fig_run(items):
         if not items:
@@ -529,16 +706,11 @@ def check_pagination(doc, rows, rules, rep):
                          if not r.para.pformat.get("keep_lines")]
         if not missing_next and not missing_lines:
             return
-        parts = []
-        if missing_next:
-            parts.append(f"{missing_next} 处没设「与下段同页」")
-        if missing_lines:
-            parts.append(f"{len(missing_lines)} 段图注/表注没设「段中不分页」")
-        rep.add("info", "图注跨页",
-                "这组图题/图注有 " + "、".join(parts) +
-                "，跨页时可能被拆开。在 WPS 里选中前一段勾「与下段同页」，"
-                "图注再勾「段中不分页」。",
-                loc=para_loc(items[0].para))
+        groups.append({
+            "loc": para_loc(items[0].para),
+            "next": missing_next,
+            "lines": len(missing_lines),
+        })
 
     for r in rows:
         if r.key in fig_keys and r.para.text.strip():
@@ -548,40 +720,27 @@ def check_pagination(doc, rows, rules, rep):
             run = []
     flush_fig_run(run)
 
-    if doc.root is None:
-        return
-    para_key = {r.para.element: r.key for r in rows}
-    for idx, tbl in enumerate(doc.root.iter(f"{W}tbl"), 1):
-        trs = tbl.findall(f"{W}tr")
-        if not trs:
-            continue
-        # 封面信息表不参与：它不会跨页，报了只是噪声。
-        keys = [para_key.get(p) for p in tbl.iter(f"{W}p")]
-        keys = [k for k in keys if k]
-        if keys and sum(1 for k in keys if k == "cover") >= len(keys) / 2:
-            continue
-        no_split = sum(1 for tr in trs
-                       if tr.find(f"{W}trPr/{W}cantSplit") is not None)
-        header = trs[0].find(f"{W}trPr/{W}tblHeader") is not None
-        problems = []
-        if no_split < len(trs):
-            problems.append(f"{len(trs) - no_split} 行没禁止跨页断行，"
-                            "跨页时一行可能被切成两半")
-        if not header:
-            problems.append("首行没设「重复标题行」，跨页后下一页不会重复表头")
-        if not problems:
-            continue
-        anchor = _table_anchor(tbl)
-        loc = f"表格{idx}" + (f"（{anchor[:28]}）" if anchor else "")
-        rep.add("warn", "表格跨页",
-                "；".join(problems) + "。规范要求续表重复表头，"
-                "请在 WPS 的表格属性里手动设置。", loc=loc)
+    if groups:
+        missing_next = sum(g["next"] for g in groups)
+        missing_lines = sum(g["lines"] for g in groups)
+        parts = []
+        if missing_next:
+            parts.append(f"{missing_next} 处没设「与下段同页」")
+        if missing_lines:
+            parts.append(f"{missing_lines} 段图注/表注没设「段中不分页」")
+        rep.add("info", "图注跨页",
+                f"共 {len(groups)} 组图表题注有跨页被拆开的风险："
+                + "，".join(parts)
+                + "。可在 WPS 里选中前一段勾「与下段同页」，"
+                "图注再勾「段中不分页」。",
+                loc=groups[0]["loc"])
 
 
-def check_missing_captions(doc, rows, rep):
+def check_missing_captions(doc, rows, rules, rep):
     """表格/图片有没有题注。工具只报告，不替作者编号写题名。"""
     if doc.root is None:
         return
+    pats = caption_patterns(rules)
 
     para_key = {r.para.element: r.key for r in rows}
     for idx, tbl in enumerate(doc.root.iter(f"{W}tbl"), 1):
@@ -592,27 +751,21 @@ def check_missing_captions(doc, rows, rep):
         keys = [k for k in keys if k]
         if keys and sum(1 for k in keys if k == "cover") >= len(keys) / 2:
             continue
-        prev = tbl.getprevious()
-        cap = None
-        for _ in range(4):
-            if prev is None or etree.QName(prev).localname != "p":
-                break
-            t = " ".join(
-                "".join(x.text or "" for x in prev.iter(f"{W}t")).split())
-            if t:
-                cap = t
-                break
-            prev = prev.getprevious()
-        anchor = _table_anchor(tbl)
+        texts = _texts_before_table(tbl)
+        cn_cap = next((t for t in texts if pats["table_zh"].match(t)), None)
+        en_cap = next((t for t in texts if pats["table_en"].match(t)), None)
+        anchor = _table_anchor(tbl, pats)
         loc = f"表格{idx}" + (f"（{anchor[:28]}）" if anchor else "")
-        if cap is None or not (PAT_TAB.match(cap) or PAT_TAB_EN.match(cap)):
-            rep.add("warn", "图表缺题注",
-                    "表格没有题注（规范要求“表N.N 表名”放在表格上方）",
-                    loc=loc)
-        elif not PAT_TAB.match(cap):
-            rep.add("warn", "图表缺题注",
-                    f"表格只有英文题注（{cap[:28]}），缺中文表题“表N.N 表名”",
-                    loc=loc)
+        if cn_cap is None:
+            if en_cap is None:
+                rep.add("warn", "图表缺题注",
+                        "表格没有题注（规范要求“表N.N 表名”放在表格上方）",
+                        loc=loc)
+            else:
+                rep.add("warn", "图表缺题注",
+                        f"表格只有英文题注（{en_cap[:28]}），"
+                        "缺中文表题“表N.N 表名”",
+                        loc=loc)
 
     for i, r in enumerate(rows):
         p = r.para
@@ -621,7 +774,7 @@ def check_missing_captions(doc, rows, rep):
         if not has_drawing(p.element):
             continue
         t = p.text.strip()
-        if t and (PAT_FIG.match(t) or PAT_FIG_EN.match(t)):
+        if t and (pats["figure_zh"].match(t) or pats["figure_en"].match(t)):
             continue
         ok = False
         for q in rows[i + 1:i + 4]:
@@ -634,7 +787,8 @@ def check_missing_captions(doc, rows, rep):
                     loc=para_loc(p))
 
 
-def check_image_table_layout(doc, rows, rep):
+def check_image_table_layout(doc, rows, rules, rep):
+    pats = caption_patterns(rules)
     not_inline, not_center = [], []
     for r in rows:
         p = r.para
@@ -673,7 +827,7 @@ def check_image_table_layout(doc, rows, rep):
             bad.append((idx, tbl))
     if bad:
         idx, tbl = bad[0]
-        anchor = _table_anchor(tbl)
+        anchor = _table_anchor(tbl, pats)
         loc = f"表格{idx}" + (f"（{anchor[:28]}）" if anchor else "")
         rep.add("warn", "图片表格格式",
                 f"{len(bad)} 张表格未居中（规范要求表格居中对齐）", loc=loc)
@@ -682,13 +836,14 @@ def check_image_table_layout(doc, rows, rep):
 PUNCT_NAME = re.compile(r"[，。；：、！？]")
 
 
-def check_caption_punct(rows, rep):
+def check_caption_punct(rows, rules, rep):
+    pats = caption_patterns(rules)
     bad = []
     for r in rows:
         if r.key not in ("figure_caption", "table_caption"):
             continue
         t = r.para.text.strip()
-        pat = PAT_FIG if r.key == "figure_caption" else PAT_TAB
+        pat = pats["figure_zh"] if r.key == "figure_caption" else pats["table_zh"]
         m = pat.match(t)
         if not m:
             continue
@@ -727,7 +882,8 @@ def check_title_gap(rows, rules, rep):
             break
 
 
-def check_numbering(rows, rep):
+def check_numbering(rows, rules, rep):
+    pats = caption_patterns(rules)
     figs, tabs = [], []
     seq = [r.para for r in rows]
 
@@ -752,7 +908,7 @@ def check_numbering(rows, rep):
             continue
         t = p.text.strip()
         is_fig = r.key == "figure_caption"
-        m = (PAT_FIG if is_fig else PAT_TAB).match(t)
+        m = (pats["figure_zh"] if is_fig else pats["table_zh"]).match(t)
         if not m:
             continue
         num = f"{m.group(1)}.{m.group(2)}"
@@ -762,7 +918,7 @@ def check_numbering(rows, rep):
             rep.add("warn", f"{label}题格式",
                     f"{label}号后缺空格（规范：{label}序与{label}名之间空 1 个空格）",
                     loc=para_loc(p))
-        bilingual(m, PAT_FIG_EN if is_fig else PAT_TAB_EN,
+        bilingual(m, pats["figure_en"] if is_fig else pats["table_en"],
                   label, "Fig " if is_fig else "Table ", p)
 
     caption_text = {idx: t for _, idx, t in figs + tabs}
@@ -785,6 +941,15 @@ def check_numbering(rows, rep):
 # --------------------------------------------------------------------------
 # 封面与声明页
 # --------------------------------------------------------------------------
+def _cover_field_label(p):
+    """封面字段叫什么，用来在报告里点名，避免漏看某一项。"""
+    t = "".join(p.text.split())
+    for lab in COVER_FIELD_LABELS:
+        if t.startswith(lab):
+            return lab
+    return t.split("：", 1)[0][:8]
+
+
 def check_cover(doc, rows, rules, rep):
     """封面不套样式，但缩进有明确规范：分类号/标题/声明页标题为 0，
     作者信息为 6 字符。声明页标题另由 check_declaration 查。"""
@@ -815,8 +980,15 @@ def check_cover(doc, rows, rules, rep):
 
     if font_bad:
         p0, got = font_bad[0]
+        names = []
+        for p, _ in font_bad:
+            lab = _cover_field_label(p)
+            if lab not in names:
+                names.append(lab)
+        extra = "、".join(names)
         rep.add("warn", "封面字体",
-                f"封面作者信息：字号应为 {want_size:g} 磅，实际 {got:g} 磅",
+                f"封面作者信息：字号应为 {want_size:g} 磅，实际 {got:g} 磅"
+                f"（涉及：{extra}）。封面不自动修改，请手动核对。",
                 loc=para_loc(p0), ok=0, total=len(font_bad))
 
     labels = {"label": "分类号/学校代号", "center": "居中标题或英文信息",
@@ -824,7 +996,14 @@ def check_cover(doc, rows, rules, rep):
     for kind, items in bad.items():
         p0, got = items[0]
         if kind == "field":
-            msg = f"封面{labels[kind]}：规范要求首行缩进 6 字符，实际 {got}"
+            names = []
+            for p, _ in items:
+                lab = _cover_field_label(p)
+                if lab not in names:
+                    names.append(lab)
+            extra = "、".join(names)
+            msg = (f"封面{labels[kind]}：规范要求首行缩进 6 字符，实际 {got}"
+                   f"（涉及：{extra}）。封面不自动修改，请手动核对。")
         else:
             msg = f"封面{labels[kind]}：不应有首行缩进，实际 {got}"
         rep.add("warn", "封面缩进", msg, loc=para_loc(p0),
@@ -1481,6 +1660,140 @@ def check_characters(doc, rules, rep):
                     loc=f"段{where[0]}" if where else "")
 
 
+CJK_RE = re.compile(r"[㐀-鿿]")
+EN_INITIALISM = re.compile(r"^(?:[A-Za-z]\.)+[A-Za-z]?$")
+EN_URLISH = re.compile(r"://|www\.|@")
+EN_PUNCT_NO_SPACE = re.compile(r"([,;:])(?=[A-Za-z])")
+EN_DOT_NO_SPACE = re.compile(r"(?<!\.)\.(?=[A-Za-z])")
+EN_TITLE_STOP = {
+    "a", "an", "the", "and", "or", "but", "nor", "for", "so", "yet",
+    "of", "in", "on", "at", "by", "to", "from", "with", "without",
+    "under", "over", "between", "among", "into", "onto", "upon", "as",
+    "than", "that", "this", "these", "those", "is", "are", "was", "were",
+    "be", "been", "being", "do", "does", "did", "can", "could", "may",
+    "might", "must", "shall", "should", "will", "would", "via", "per", "vs",
+}
+
+
+def check_en_punct_space(rows, rep):
+    """英文摘要：标点后少了半角空格。
+
+    只报告不改。小数点（1.5）、千分位（1,000）、时间（10:30）、网址/邮箱、
+    首字母缩写（U.S.A. / e.g.）都跳过，避免把正常写法当成漏空格。
+    """
+    total, examples, first = 0, [], None
+    for r in rows:
+        if r.key != "abstract_en_body":
+            continue
+        text = r.para.text.strip()
+        if not text or not re.search(r"[A-Za-z]", text):
+            continue
+        bad = []
+        for token in (m.group(0) for m in re.finditer(r"\S+", text)):
+            if EN_URLISH.search(token) or EN_INITIALISM.match(token):
+                continue
+            for m in EN_PUNCT_NO_SPACE.finditer(token):
+                i = m.start()
+                left = token[i - 1] if i else ""
+                right = token[i + 1] if i + 1 < len(token) else ""
+                if left.isdigit() and right.isdigit():
+                    continue
+                bad.append(token)
+                break
+            for m in EN_DOT_NO_SPACE.finditer(token):
+                i = m.start()
+                # e.g. / i.e. / U.S.A. 内部的点，不是句子分隔
+                if re.match(r"[A-Za-z]\.", token[i + 1:i + 3]):
+                    continue
+                bad.append(token)
+                break
+        bad = list(dict.fromkeys(bad))
+        if bad:
+            total += len(bad)
+            first = first or r.para
+            if len(examples) < 3:
+                examples.extend(bad[:3 - len(examples)])
+    if not total:
+        return
+    rep.add("warn", "英文标点",
+            f"英文摘要里有 {total} 处标点后没有空格，如："
+            + "、".join(examples)
+            + "。英文标点后应空一个半角空格；请手动检查。",
+            loc=para_loc(first))
+
+
+def _is_english_text(text):
+    return bool(re.search(r"[A-Za-z]", text)) and not CJK_RE.search(text)
+
+
+def _find_en_title(rows):
+    """封面上的英文题目：封面区里第一段英文居中的正文，直到 “by” 为止。"""
+    cover = [r for r in rows if r.key == "cover"]
+    start = None
+    for i, r in enumerate(cover):
+        text = r.para.text.strip()
+        if (cover_kind(r.para) == "center" and _is_english_text(text)
+                and len(re.findall(r"[A-Za-z]+", text)) >= 3):
+            start = i
+            break
+    if start is None:
+        return None
+    parts = []
+    for r in cover[start:]:
+        text = r.para.text.strip()
+        if text.lower() == "by":
+            break
+        if cover_kind(r.para) != "center" or not _is_english_text(text):
+            break
+        parts.append(text)
+    return " ".join(parts)
+
+
+def _title_case_issues(title):
+    words = re.findall(r"[A-Za-z][A-Za-z'’\-]*", title)
+    bad = []
+    for i, w in enumerate(words):
+        segs = re.split(r"[-'’]", w)
+        if any(re.search(r"\d", s) for s in segs):
+            continue
+        # 全大写缩写（DNA、RNA）和内部有大写的基因名（DemoGene1）不动
+        if any(s.isupper() and len(s) > 1 for s in segs):
+            continue
+        if any(c.isupper() for c in w[1:]):
+            continue
+        low = w.lower().strip("'’")
+        if i == 0:
+            if w[0].islower():
+                bad.append(w)
+            continue
+        if low in EN_TITLE_STOP:
+            continue
+        if w[0].isupper():
+            continue
+        # 物种拉丁名（Examplea plantus）：夹在两个大写词之间或位于末尾，通常小写
+        prev = words[i - 1] if i else ""
+        nxt = words[i + 1] if i + 1 < len(words) else ""
+        if prev[:1].isupper() and (not nxt or nxt[:1].isupper()):
+            continue
+        bad.append(w)
+    return list(dict.fromkeys(bad))
+
+
+def check_en_title_capitalization(rows, rep):
+    """英文题目每个实词首字母大写。只报告，物种拉丁名不误伤。"""
+    title = _find_en_title(rows)
+    if not title:
+        return
+    bad = _title_case_issues(title)
+    if not bad:
+        return
+    rep.add("warn", "英文题目大小写",
+            f"英文题目有 {len(bad)} 个实词疑似没有首字母大写："
+            + "、".join(bad[:5])
+            + "。规范要求每个实词首字母大写；物种拉丁名通常小写，请人工确认。",
+            loc=f"英文题目：{title[:24]}")
+
+
 def not_implemented_items(rules):
     """规则里写了、但没有对应代码的条目。报告和界面共用这一份。"""
     return (rules.get("not_implemented") or {}).get("keys") or []
@@ -1501,16 +1814,17 @@ def run_check(input_path, rules, report_path=None, rules_path=None, on_stage=Non
         ("章节结构", lambda: check_sections(doc, rules, rep)),
         ("封面缩进", lambda: check_cover(doc, rows, rules, rep)),
         ("原创性声明", lambda: check_declaration(doc, rows, rules, rep)),
-        ("图表缺题注", lambda: check_missing_captions(doc, rows, rep)),
-        ("图片与表格布局", lambda: check_image_table_layout(doc, rows, rep)),
-        ("题注标点", lambda: check_caption_punct(rows, rep)),
+        ("图表缺题注", lambda: check_missing_captions(doc, rows, rules, rep)),
+        ("图片与表格布局", lambda: check_image_table_layout(doc, rows, rules, rep)),
+        ("题注标点", lambda: check_caption_punct(rows, rules, rep)),
+        ("英文标点", lambda: check_en_punct_space(rows, rep)),
         ("标题字距", lambda: check_title_gap(rows, rules, rep)),
         ("内容与结构要求", lambda: check_content_requirements(doc, rows, rules, rep)),
         ("标题序号", lambda: check_heading_numbers(rows, rules, rep)),
         ("关键词格式", lambda: check_keyword_format(rows, rules, rep)),
         ("参考文献格式", lambda: check_reference_format(rows, rules, rep)),
         ("另起一页", lambda: check_new_page(rows, rules, rep)),
-        ("图表题注与编号", lambda: check_numbering(rows, rep)),
+        ("图表题注与编号", lambda: check_numbering(rows, rules, rep)),
         ("标题与正文同段", lambda: check_merged_headings(rows, rep)),
         ("跨页保护与表格", lambda: check_pagination(doc, rows, rules, rep)),
         ("字体字号行距缩进", lambda: check_styles(doc, rows, rules, rep)),
@@ -1518,13 +1832,14 @@ def run_check(input_path, rules, report_path=None, rules_path=None, on_stage=Non
         ("字数", lambda: check_wordcount(doc, rules, rep)),
         ("标点全角半角", lambda: check_punctuation(doc, rules, rep)),
         ("异常字符", lambda: check_characters(doc, rules, rep)),
+        ("英文题目大小写", lambda: check_en_title_capitalization(rows, rep)),
     ]
     total = 2 + len(checks)
 
     stage(on_stage, "正在读取文档…", 0, total)
     doc = load(input_path)
     stage(on_stage, "正在分类段落…", 1, total)
-    rows = classify(doc)
+    rows = classify(doc, caption_patterns(rules))
 
     rep = Report()
     for k, (name, fn) in enumerate(checks):
@@ -1599,8 +1914,8 @@ def write_report(rep, doc, rows, input_path, rules, rules_path, report_path):
     nk = not_implemented_items(rules)
     if nk:
         lines += ["", f"## 规范要求、本工具尚未实现（{len(nk)} 项）", "",
-                  "> 这些条目写在规则文件里，但没有对应的检查或修正代码。"
-                  "单列出来，是为了不让人以为它们已经在查了。"]
+                  "> 学校的规则文件还包含以下条目，但因技术原因本工具暂时无法进行检查，"
+                  "请用户手动检查甄别。"]
         lines.append("")
         for e in nk:
             lines.append(f"- `{e['key']}` — {e['desc']}  \n  _{e['why']}_")

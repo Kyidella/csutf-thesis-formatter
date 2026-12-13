@@ -77,7 +77,7 @@ def test_检查结果能按分类取用(app, rules, tmp_path):
 # ---- 格式化 ----
 def test_格式化写出文件且不原地修改(app, rules, tmp_path):
     src = build_docx(tmp_path / "a.docx",
-                     paragraphs=[("图2.1油茶果实", None, "center", "宋体", None, 10.5)])
+                     paragraphs=[("图2.1示例植物", None, "center", "宋体", None, 10.5)])
     before = src.read_bytes()
     dst = tmp_path / "b.docx"
 
@@ -92,7 +92,7 @@ def test_格式化写出文件且不原地修改(app, rules, tmp_path):
 
 def test_预演不写文件(app, rules, tmp_path):
     src = build_docx(tmp_path / "a.docx",
-                     paragraphs=[("图2.1油茶果实", None, "center", "宋体", None, 10.5)])
+                     paragraphs=[("图2.1示例植物", None, "center", "宋体", None, 10.5)])
     dst = tmp_path / "b.docx"
     out = run_job(app, JobThread("format", src, rules, output_path=dst, dry_run=True))
     p = out["finished"]
@@ -102,7 +102,7 @@ def test_预演不写文件(app, rules, tmp_path):
 
 def test_输出路径与原文件相同会被拦下(app, rules, tmp_path):
     src = build_docx(tmp_path / "a.docx",
-                     paragraphs=[("图2.1油茶果实", None, "center", "宋体", None, 10.5)])
+                     paragraphs=[("图2.1示例植物", None, "center", "宋体", None, 10.5)])
     out = run_job(app, JobThread("format", src, rules, output_path=src))
     assert out["failed"] is not None, "原地修改必须被拒绝"
     assert out["finished"] is None
@@ -112,7 +112,7 @@ def test_输出路径与原文件相同会被拦下(app, rules, tmp_path):
 def test_失败不留半截文件(app, rules, tmp_path):
     """写一半失败时，目标位置不能出现一个残缺的 docx。"""
     src = build_docx(tmp_path / "a.docx",
-                     paragraphs=[("图2.1油茶果实", None, "center", "宋体", None, 10.5)])
+                     paragraphs=[("图2.1示例植物", None, "center", "宋体", None, 10.5)])
     dst = tmp_path / "sub" / "b.docx"      # 目录不存在 -> 写入必失败
     out = run_job(app, JobThread("format", src, rules, output_path=dst))
     assert out["failed"] is not None
@@ -160,7 +160,7 @@ def test_能找到内置规则():
 def test_输出目录不存在时给出明确的提示(app, rules, tmp_path):
     """别让人以为是"文件被移动了"——那是输入侧的说法。"""
     src = build_docx(tmp_path / "a.docx",
-                     paragraphs=[("图2.1油茶果实", None, "center", "宋体", None, 10.5)])
+                     paragraphs=[("图2.1示例植物", None, "center", "宋体", None, 10.5)])
     dst = tmp_path / "没有这个目录" / "b.docx"
     out = run_job(app, JobThread("format", src, rules, output_path=dst))
     name, msg = out["failed"]
@@ -170,7 +170,7 @@ def test_输出目录不存在时给出明确的提示(app, rules, tmp_path):
 
 def test_输出路径与原文件相同报的是路径错(app, rules, tmp_path):
     src = build_docx(tmp_path / "a.docx",
-                     paragraphs=[("图2.1油茶果实", None, "center", "宋体", None, 10.5)])
+                     paragraphs=[("图2.1示例植物", None, "center", "宋体", None, 10.5)])
     out = run_job(app, JobThread("format", src, rules, output_path=src))
     assert out["failed"][0] == "OutputPathError"
     assert "不能和原文件是同一个" in out["failed"][1]

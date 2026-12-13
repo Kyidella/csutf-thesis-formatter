@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from docx import Document
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
 
@@ -43,6 +44,120 @@ def set_font(run, cn=None, en=None, size_pt=None, bold=None):
         run.font.size = Pt(size_pt)
     if bold is not None:
         run.font.bold = bold
+
+
+def add_page_number_footer(doc, align="left", cn="宋体", en="宋体",
+                           size_pt=12):
+    """在页脚放一个 PAGE 域，并按需设成“错”的格式。"""
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    ALIGN = {"left": WD_ALIGN_PARAGRAPH.LEFT,
+             "center": WD_ALIGN_PARAGRAPH.CENTER,
+             "right": WD_ALIGN_PARAGRAPH.RIGHT}
+    p = doc.sections[0].footer.paragraphs[0]
+    p.alignment = ALIGN[align]
+
+    def add_field_child(tag, **attrs):
+        r = p.add_run()
+        el = OxmlElement(tag)
+        for k, v in attrs.items():
+            el.set(qn(k), v)
+        r._r.append(el)
+        return r
+
+    add_field_child("w:fldChar", **{"w:fldCharType": "begin"})
+    instr = add_field_child("w:instrText")
+    instr._r[-1].set(qn("xml:space"), "preserve")
+    instr._r[-1].text = " PAGE "
+    add_field_child("w:fldChar", **{"w:fldCharType": "separate"})
+    p.add_run("1")
+    add_field_child("w:fldChar", **{"w:fldCharType": "end"})
+    for r in p.runs:
+        set_font(r, cn=cn, en=en, size_pt=size_pt)
+
+
+def add_footnote_to_docx(path, dup_ref=False):
+    """给 python-docx 建的文档补一条真脚注（python-docx 不支持脚注）。
+
+    脚注正文故意写成错的格式：宋体 12 磅、两端对齐、首行缩进 2 字，
+    而且第二段也带了 footnoteRef（WPS 会把一条脚注显示成两个“1”）。
+    dup_ref=True 时再把同一个脚注 id 引用到第二段正文，制造重复引用。
+    """
+    import zipfile
+
+    from lxml import etree
+
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    path = Path(path)
+    zin = zipfile.ZipFile(path)
+    parts = {n: zin.read(n) for n in zin.namelist()}
+    zin.close()
+
+    ns = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/'
+          '2006/main"')
+    footnotes = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:footnotes {ns}>
+  <w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>
+  <w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>
+  <w:footnote w:id="1">
+    <w:p>
+      <w:pPr><w:jc w:val="both"/><w:ind w:firstLine="420"/></w:pPr>
+      <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="24"/></w:rPr><w:t>这是一条脚注。</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:jc w:val="both"/></w:pPr>
+      <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体"/><w:sz w:val="24"/></w:rPr><w:t>脚注第二段。</w:t></w:r>
+    </w:p>
+  </w:footnote>
+</w:footnotes>"""
+    parts["word/footnotes.xml"] = footnotes.encode("utf-8")
+
+    ct = etree.fromstring(parts["[Content_Types].xml"])
+    if not any((el.get("PartName") or "").endswith("/word/footnotes.xml")
+               for el in ct):
+        el = etree.SubElement(ct, "{http://schemas.openxmlformats.org/"
+                                  "package/2006/content-types}Override")
+        el.set("PartName", "/word/footnotes.xml")
+        el.set("ContentType", "application/vnd.openxmlformats-officedocument."
+                              "wordprocessingml.footnotes+xml")
+    parts["[Content_Types].xml"] = etree.tostring(
+        ct, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+    rels_name = "word/_rels/document.xml.rels"
+    rels = etree.fromstring(parts[rels_name])
+    ids = {el.get("Id") for el in rels}
+    rid = "rIdFootnote1"
+    while rid in ids:
+        rid += "x"
+    el = etree.SubElement(
+        rels, "{http://schemas.openxmlformats.org/package/2006/"
+              "relationships}Relationship")
+    el.set("Id", rid)
+    el.set("Type", "http://schemas.openxmlformats.org/officeDocument/2006/"
+                   "relationships/footnotes")
+    el.set("Target", "footnotes.xml")
+    parts[rels_name] = etree.tostring(
+        rels, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+    doc = etree.fromstring(parts["word/document.xml"])
+    paras = doc.findall(".//" + W + "p")
+    if not paras:
+        raise ValueError("文档里没有段落，无法挂脚注引用")
+    r = etree.SubElement(paras[0], W + "r")
+    ref = etree.SubElement(r, W + "footnoteReference")
+    ref.set(W + "id", "1")
+    if dup_ref and len(paras) > 1:
+        r2 = etree.SubElement(paras[1], W + "r")
+        ref2 = etree.SubElement(r2, W + "footnoteReference")
+        ref2.set(W + "id", "1")
+    parts["word/document.xml"] = etree.tostring(
+        doc, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zout:
+        for name, data in parts.items():
+            zout.writestr(name, data)
 
 
 def set_style_font(doc, style_name, cn=None, en=None, size_pt=None):

@@ -9,12 +9,13 @@
 （见 field_safety_test.py 与 textfix.py 开头的三条纪律）。
 
 为什么样式级先做而不是逐段写直接格式：
-  某样本论文的二级标题的 ascii 字体是"宋体"（"1.2" 显示成宋体），27 段全错，
+  某份论文的二级标题的 ascii 字体是"宋体"（"1.2" 显示成宋体），27 段全错，
   根因在样式定义里。改 1 处样式就能全好，比动 27 段的几百个 run 面小得多。
   改动越少，出错面越小。
 
 两条硬约束：
-  1. 只改 word/document.xml 与 word/styles.xml，其余 zip 部件逐字节照抄
+  1. 只改 word/document.xml、word/styles.xml，以及页码/脚注所在的
+     word/footerN.xml、word/footnotes.xml；其余 zip 部件逐字节照抄
      —— 由此可验证"没动别的"
   2. 永远另存新文件，绝不原地修改
 
@@ -31,11 +32,13 @@ from pathlib import Path
 from lxml import etree
 
 from classifier import classify, cover_kind
-from check_docx import SKIP_FIX_KEYS, cli_guard, missing_sections
+from check_docx import (SKIP_FIX_KEYS, caption_patterns, cli_guard,
+                        missing_sections)
 from docmodel import (TWIPS_PER_CM, has_drawing, has_inline_drawing,
                       load, stage)
 from textfix import fix_text
-from wordstyles import STYLES, StyleChange, ensure_styles
+from wordstyles import (STYLES, StyleChange, ensure_styles, _set_rfonts,
+                        _set_size)
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 DOCUMENT = "word/document.xml"
@@ -232,6 +235,229 @@ def fix_numbering(doc, rows, rules, changes, notes):
 
 
 # --------------------------------------------------------------------------
+# 页码外观（页脚部件）
+# --------------------------------------------------------------------------
+# pPr 子元素有固定顺序；插错位置 Word 能容忍，WPS 不一定，按标准顺序放。
+_PPR_ORDER = (
+    "pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr",
+    "widowControl", "numPr", "suppressLineNumbers", "pBdr", "shd", "tabs",
+    "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct",
+    "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd",
+    "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents",
+    "suppressOverlap", "jc", "textDirection", "textAlignment",
+    "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr",
+    "sectPr", "pPrChange",
+)
+
+
+def _ensure_ordered(parent, tag, order):
+    node = parent.find(f"{W}{tag}")
+    if node is not None:
+        return node
+    node = parent.makeelement(f"{W}{tag}", {})
+    rank = order.index(tag) if tag in order else len(order)
+    idx = len(parent)
+    for i, child in enumerate(parent):
+        name = etree.QName(child).localname
+        if name in order and order.index(name) > rank:
+            idx = i
+            break
+    parent.insert(idx, node)
+    return node
+
+
+def _ppr_ensure(ppr, tag):
+    return _ensure_ordered(ppr, tag, _PPR_ORDER)
+
+
+# sectPr 与 footnotePr 的子元素也有固定顺序。
+_SECTPR_ORDER = (
+    "headerReference", "footerReference", "footnotePr", "endnotePr", "type",
+    "pgSz", "pgMar", "paperSrc", "pgBorders", "lnNumType", "pgNumType",
+    "cols", "formProt", "vAlign", "noEndnote", "titlePg", "textDirection",
+    "bidi", "rtlGutter", "docGrid", "printerSettings", "sectPrChange",
+)
+_FOOTNOTE_ORDER = ("pos", "numFmt", "numStart", "numRestart")
+
+
+def fix_footnote_numbering(doc, rules, changes, notes):
+    """脚注编号：①②③，每页重新编号。没有真实脚注就不动。"""
+    if not getattr(doc, "footnote_paras", None):
+        return
+    rule = rules["styles"]["footnote"]
+    if rule.get("marker_style") != "circled":
+        return
+    n = 0
+    for sec in doc.sections:
+        fp = _ensure_ordered(sec.element, "footnotePr", _SECTPR_ORDER)
+        nf = _ensure_ordered(fp, "numFmt", _FOOTNOTE_ORDER)
+        nr = _ensure_ordered(fp, "numRestart", _FOOTNOTE_ORDER)
+        if (nf.get(f"{W}val") == "decimalEnclosedCircle"
+                and nr.get(f"{W}val") == "eachPage"):
+            continue
+        nf.set(f"{W}val", "decimalEnclosedCircle")
+        nr.set(f"{W}val", "eachPage")
+        n += 1
+    if n:
+        changes.append(Change(None, "脚注编号",
+                              f"{n} 个节未统一",
+                              "①②③，每页重新编号"))
+
+
+_RPR_STRIP_FOOTNOTE = ("rFonts", "sz", "szCs")
+_PPR_STRIP_FOOTNOTE = ("spacing", "ind", "jc")
+
+
+def _strip_extra_footnote_refs(fn):
+    """多段落脚注只有第一段该带编号标记。
+
+    后面的段落如果也带 w:footnoteRef，WPS 会给每段都显示一个“1”，
+    看起来就像把一条脚注拆成了好几条。保留最早的一个，其余删掉。
+    """
+    kept, removed = False, 0
+    for p in fn.iter(f"{W}p"):
+        for ref in list(p.iter(f"{W}footnoteRef")):
+            if not kept:
+                kept = True
+                continue
+            run = ref.getparent()
+            if run is not None and etree.QName(run).localname == "r":
+                kids = {etree.QName(c).localname for c in run}
+                if kids <= {"rPr", "footnoteRef"}:
+                    run.getparent().remove(run)
+                    removed += 1
+                    continue
+            ref.getparent().remove(ref)
+            removed += 1
+    return removed
+
+
+def fix_footnotes(doc, rules, style_map, changes, notes):
+    """给脚注正文套「脚注」样式，清掉会盖住样式的直接格式。
+
+    只处理真正的脚注，分隔线（separator）不动；脚注里的引用标记 run 只清
+    字体字号，保留它的 rStyle / 上标属性。
+    """
+    root = getattr(doc, "footnotes_root", None)
+    infos = getattr(doc, "footnote_paras", [])
+    sid = style_map.get("footnote")
+    if root is None or not infos or not sid:
+        return {}
+
+    extra_marks = 0
+    for fn in root.findall(f"{W}footnote"):
+        if fn.get(f"{W}type") in ("separator", "continuationSeparator",
+                                  "continuationNotice"):
+            continue
+        extra_marks += _strip_extra_footnote_refs(fn)
+
+    n = 0
+    for info in infos:
+        p = info["element"]
+        ppr = p.find(f"{W}pPr")
+        if ppr is None:
+            ppr = p.makeelement(f"{W}pPr", {})
+            p.insert(0, ppr)
+        ps = _ensure_ordered(ppr, "pStyle", _PPR_ORDER)
+        changed = ps.get(f"{W}val") != sid
+        ps.set(f"{W}val", sid)
+        for tag in _PPR_STRIP_FOOTNOTE:
+            node = ppr.find(f"{W}{tag}")
+            if node is not None:
+                ppr.remove(node)
+                changed = True
+        for r in p.iter(f"{W}r"):
+            rpr = r.find(f"{W}rPr")
+            if rpr is None:
+                continue
+            for tag in _RPR_STRIP_FOOTNOTE:
+                node = rpr.find(f"{W}{tag}")
+                if node is not None:
+                    rpr.remove(node)
+                    changed = True
+        if changed:
+            n += 1
+    if not n and not extra_marks:
+        return {}
+    if n:
+        changes.append(Change(None, "脚注格式",
+                              f"{n} 段脚注正文",
+                              "套用「脚注」样式（宋体 / Times New Roman / 小五）"))
+    if extra_marks:
+        changes.append(Change(None, "脚注编号",
+                              f"{extra_marks} 处多余标记",
+                              "多段落脚注只在第一段显示编号"))
+    return {"word/footnotes.xml": root}
+
+
+def fix_page_numbers(doc, rules, changes, notes):
+    """统一页脚里页码的居中 / 西文字体 / 字号 / 修饰线。
+
+    返回需要回写的 {部件名: XML 根}。只改含 PAGE 域的段落，页脚里的其他
+    文字不动。页码外观常写在名为 footer 的样式里，直接写样式也能生效，
+    但样式可能被别处复用；写在这几段自己的直接格式上，影响面最小。
+    """
+    infos = getattr(doc, "page_numbers", [])
+    if not infos:
+        return {}
+    pag = rules.get("pagination") or {}
+    want_center = pag.get("position") == "bottom-center"
+    font = pag.get("font_en") or "Times New Roman"
+    size = pag.get("size_pt") or 9.0
+    no_decorate = pag.get("decorate") == "none"
+
+    def needs(info):
+        return (
+            (want_center and info["align"] != "center")
+            or (info["font_ascii"] or "") != font
+            or info["size_pt"] is None or abs(info["size_pt"] - size) > 0.05
+            or (no_decorate and info["border"])
+        )
+
+    touched, n = {}, 0
+    for info in infos:
+        if not needs(info):
+            continue
+        p = info["element"]
+        ppr = p.find(f"{W}pPr")
+        if ppr is None:
+            ppr = p.makeelement(f"{W}pPr", {})
+            p.insert(0, ppr)
+        if want_center:
+            _ppr_ensure(ppr, "jc").set(f"{W}val", "center")
+        ind = _ppr_ensure(ppr, "ind")
+        for attr in ("firstLineChars", "leftChars", "rightChars",
+                     "firstLine", "left", "right"):
+            ind.set(f"{W}{attr}", "0")
+        for attr in ("hanging", "hangingChars"):
+            ind.attrib.pop(f"{W}{attr}", None)
+        sp = _ppr_ensure(ppr, "spacing")
+        for attr in ("before", "after"):
+            sp.set(f"{W}{attr}", "0")
+            sp.attrib.pop(f"{W}{attr}Lines", None)
+        sp.set(f"{W}line", "240")
+        sp.set(f"{W}lineRule", "auto")
+        bdr = ppr.find(f"{W}pBdr")
+        if bdr is not None and no_decorate:
+            ppr.remove(bdr)
+        for r in p.iter(f"{W}r"):
+            rpr = r.find(f"{W}rPr")
+            if rpr is None:
+                rpr = r.makeelement(f"{W}rPr", {})
+                r.insert(0, rpr)
+            _set_rfonts(rpr, None, font)
+            _set_size(rpr, size)
+        touched[info["part"]] = doc.footer_roots[info["part"]]
+        n += 1
+
+    if n:
+        changes.append(Change(None, "页码外观",
+                              f"{n} 个页码段落未统一",
+                              f"页脚居中 · {font} · {size:g} 磅"))
+    return touched
+
+
+# --------------------------------------------------------------------------
 # 段落映射到样式
 # --------------------------------------------------------------------------
 # 目录条目由 TOC 域生成，样式由 Word 自己套（toc 1/2/3）；
@@ -268,7 +494,7 @@ def _bridge_heading_gaps(rows, stat):
     """标题和后面的图/表之间隔着空段时，把空段也设成「与下段同页」。
 
     Word 的 keepNext 是两两生效的：标题拴住空段、空段不拴图片，
-    标题照样会和图片分到两页（用户实测 1.4 技术路线、4.3.2）。
+    标题照样会和图片分到两页（实测有的标题和图片之间就会这样）。
     """
     for i, r in enumerate(rows):
         if r.key not in HEADING_KEYS:
@@ -318,37 +544,13 @@ def _set_ind_attrs(el, chars, pt):
     return changed
 
 
-def _set_run_size(el, pt):
-    """把段落里所有 run 的字号设成 pt（封面作者信息用）。"""
-    changed = False
-    val = str(int(round(pt * 2)))
-    for r in el.findall(f"{W}r"):
-        rpr = r.find(f"{W}rPr")
-        if rpr is None:
-            rpr = r.makeelement(f"{W}rPr", {})
-            r.insert(0, rpr)
-        for tag in ("sz", "szCs"):
-            node = rpr.find(f"{W}{tag}")
-            if node is None:
-                node = rpr.makeelement(f"{W}{tag}", {})
-                rpr.append(node)
-            if node.get(f"{W}val") != val:
-                node.set(f"{W}val", val)
-                changed = True
-    return changed
+def fix_declaration_indents(rows, changes):
+    """只修原创性声明页正文的首行缩进。
 
-
-def fix_cover_indents(rows, rules, changes):
-    """修封面/声明页的首行缩进，并把封面作者信息改成规范字号。
-
-    封面不套样式（版式各人不同），但分类号、居中标题、声明页标题应为 0，
-    作者信息应为 6 字符；作者信息的字号规范是四号（14 磅）。
-    只动首行缩进和字号，不动字体和左右缩进。
+    封面只报告、不自动改：封面版式各人不同，改字号/缩进容易把文字挤到
+    下一行（有的封面就因为字号变大而换行）。签名和日期行不动。
     """
-    rule = ((rules.get("styles") or {}).get("cover_fields") or {})
-    target_size = float(rule.get("size_pt") or 14.0)
     n = 0
-    n_font = 0
     in_decl = False
     for r in rows:
         if r.key != "cover":
@@ -361,7 +563,7 @@ def fix_cover_indents(rows, rules, changes):
                 n += 1
             in_decl = True
             continue
-        # 声明页正文：首行 2 字符（模板是 28 磅 / 14 磅）。签名和日期行不动。
+        # 声明页正文：首行 2 字符（模板是 28 磅 / 14 磅）。
         if in_decl and kind is None and p.text.strip():
             t = "".join(p.text.split())
             if t.startswith(("作者签名", "导师签名", "年")) or "签名：" in t:
@@ -369,23 +571,8 @@ def fix_cover_indents(rows, rules, changes):
             size = p.size_pt or 12.0
             if _set_ind_attrs(p.element, 2.0, 2.0 * size):
                 n += 1
-            continue
-        if kind is None:
-            continue
-        if kind == "field":
-            if _set_ind_attrs(p.element, 6.0, 6.0 * target_size):
-                n += 1
-            if _set_run_size(p.element, target_size):
-                n_font += 1
-        elif kind in ("label", "field_label", "center"):
-            if _set_ind_attrs(p.element, 0.0, 0.0):
-                n += 1
     if n:
-        changes.append(Change(None, "封面缩进", "有首行缩进",
-                              "已按规范清零或改为 6 字符"))
-    if n_font:
-        changes.append(Change(None, "封面字体", "字号不符",
-                              f"作者信息改为四号（{target_size:g} 磅）"))
+        changes.append(Change(None, "声明页缩进", "有首行缩进", "改为 2 字符"))
 
 
 def fix_blank_lines(rows, rules, changes):
@@ -670,13 +857,15 @@ def apply(input_path, rules, output_path=None, dry_run=False, on_stage=None):
     stage(on_stage, "正在读取文档…", 0, total)
     doc = load(input_path)
     stage(on_stage, "正在分类段落…", 1, total)
-    rows = classify(doc)
+    rows = classify(doc, caption_patterns(rules))
     changes, notes = [], []
 
     stage(on_stage, "正在改文档级格式（页边距/页面/页码）…", 2, total)
     fix_margins(doc, rules, changes, notes)
     fix_page_size(doc, rules, changes, notes)
     fix_numbering(doc, rows, rules, changes, notes)
+    fix_footnote_numbering(doc, rules, changes, notes)
+    page_number_parts = fix_page_numbers(doc, rules, changes, notes)
 
     stage(on_stage, "正在修文本（题注空格/异常字符/标点）…", 3, total)
     fix_text(doc, rows, rules, changes, notes)
@@ -684,6 +873,7 @@ def apply(input_path, rules, output_path=None, dry_run=False, on_stage=None):
     stage(on_stage, "正在写样式定义…", 4, total)
     styles_root = _load_styles_root(input_path)
     style_map = ensure_styles(styles_root, rules, changes, notes)
+    footnote_parts = fix_footnotes(doc, rules, style_map, changes, notes)
 
     stage(on_stage, "正在把段落指到样式…", 5, total)
     stat = apply_paragraph_styles(doc, rows, rules, style_map,
@@ -697,7 +887,7 @@ def apply(input_path, rules, output_path=None, dry_run=False, on_stage=None):
         notes.append(f"{stat['fig_keep']} 处图片/图题/表题补了「与下段同页」，"
                      "避免图片和图题、或图题和图注被分到两页")
     fix_blank_lines(rows, rules, changes)
-    fix_cover_indents(rows, rules, changes)
+    fix_declaration_indents(rows, changes)
 
     # 缺章节目录在缺摘要、缺参考文献的稿子上排版时，改动清单看着一切正常，
     # 用户会以为文档没问题。结构化放进 stat，界面才能单独醒目地提示。
@@ -710,7 +900,10 @@ def apply(input_path, rules, output_path=None, dry_run=False, on_stage=None):
 
     if changes and output_path and not dry_run:
         stage(on_stage, "正在写入文件…", 6, total)
-        _write(input_path, doc.root, styles_root, output_path)
+        extra_parts = dict(page_number_parts)
+        extra_parts.update(footnote_parts)
+        _write(input_path, doc.root, styles_root, output_path,
+               extra_parts=extra_parts)
     return changes, notes, style_map, stat
 
 
@@ -719,10 +912,11 @@ def _load_styles_root(path):
         return etree.fromstring(z.read(STYLES))
 
 
-def _write(input_path, doc_root, styles_root, output_path):
-    """只替换 document.xml 与 styles.xml，其余部件逐字节照抄。
+def _write(input_path, doc_root, styles_root, output_path, extra_parts=None):
+    """替换 document.xml、styles.xml 和被改动过的页脚/脚注部件，其余逐字节照抄。
 
-    由此可验证"没动到别的东西"：比对其余部件的哈希即可。
+    extra_parts 只放真正改过的 footerN.xml / footnotes.xml，没改的部件不会被
+    重写，"其余部件逐字节照抄"的验证范围才保得住。
     """
     src = Path(input_path)
     dst = Path(output_path)
@@ -734,6 +928,8 @@ def _write(input_path, doc_root, styles_root, output_path):
                               encoding="UTF-8", standalone=True)
 
     new = {DOCUMENT: dump(doc_root), STYLES: dump(styles_root)}
+    for name, root in (extra_parts or {}).items():
+        new[name] = dump(root)
 
     with zipfile.ZipFile(src) as zin, \
             zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:

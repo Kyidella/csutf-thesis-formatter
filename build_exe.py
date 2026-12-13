@@ -42,6 +42,8 @@ from version import __version__
 ROOT = Path(__file__).resolve().parent
 RULES_DIR = ROOT / "rules"
 STAGE = ROOT / "build" / "staged_rules"
+ASSETS_DIR = ROOT / "assets"
+STAGE_ASSETS = ROOT / "build" / "staged_assets"
 NAME = "ThesisFormatter"
 FULL_NAME = f"{NAME}-v{__version__}"
 
@@ -119,13 +121,32 @@ def clean():
 LEGAL_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md", "LICENSE-LGPLv3.txt")
 
 
+def stage_assets():
+    """把图标复制到 ASCII 暂存目录。
+
+    和规则文件同理：仓库路径里有中文（桌面），PyInstaller 的 --icon /
+    --add-data 对中文路径不稳。运行时仍然映射成 assets/ 目录。
+    """
+    if STAGE_ASSETS.exists():
+        shutil.rmtree(STAGE_ASSETS)
+    STAGE_ASSETS.mkdir(parents=True)
+    for name in ("app.ico", "app-icon.png"):
+        src = ASSETS_DIR / name
+        if not src.exists():
+            sys.exit(f"没找到图标文件：{src}")
+        shutil.copy(src, STAGE_ASSETS / name)
+
+
 def _run_pyinstaller(onefile):
+    sep = ";" if sys.platform == "win32" else ":"
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--windowed",
         "--onefile" if onefile else "--onedir",
         "--name", FULL_NAME,
-        f"--add-data={STAGE}{';' if sys.platform == 'win32' else ':'}rules",
+        f"--add-data={STAGE}{sep}rules",
+        f"--add-data={STAGE_ASSETS}{sep}assets",
+        f"--icon={STAGE_ASSETS / 'app.ico'}",
     ]
     for m in EXCLUDES:
         cmd += ["--exclude-module", m]
@@ -177,6 +198,7 @@ def build(do_clean, mode="onefile"):
     if do_clean:
         clean()
     stage_rules()
+    stage_assets()
 
     if mode == "onedir":
         build_onedir()

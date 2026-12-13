@@ -2,7 +2,7 @@
 
 用 Qt 的 offscreen 平台跑，不需要人盯着屏幕。测不到"好不好看"，
 但能测到"点下去会不会崩"——控件名拼错、信号忘了接、渲染时取到 None，
-这类错误等到面试演示时才暴露就太晚了。
+这类错误等到正式使用时才暴露就太晚了。
 
 跑法（和别的测试一样）：python -m pytest tests/test_app.py
 """
@@ -77,6 +77,11 @@ def test_窗口能搭起来(window):
     assert not window.rules_path is None
 
 
+def test_图标文件存在且能加载(window):
+    assert app_module.app_icon_path().exists(), "assets/app-icon.png 没打进去"
+    assert not window.windowIcon().isNull(), "窗口图标没加载上"
+
+
 def test_规则文件被读进来(window, rules):
     assert window.rules is not None, "内置规则没加载上"
     assert window.rules["page"]["margins_cm"]["top"] == 2.5
@@ -93,8 +98,8 @@ def test_没选文件就点检查会给提示而不是崩(window):
 def test_检查跑完把结果填进三个页签(window, tmp_path):
     src = sample(tmp_path, margins_cm=(2.54, 2.54, 3.17, 3.17),
                  paragraphs=[("摘  要", None, "center", "黑体", None, 18),
-                             ("油茶果实滞育研究。", None, None, "宋体", None, 12),
-                             ("图2.1油茶果实", None, "center", "宋体", None, 10.5)])
+                             ("示例植物生长研究。", None, None, "宋体", None, 12),
+                             ("图2.1示例植物", None, "center", "宋体", None, 10.5)])
     window.set_input(str(src))
     assert "a.docx" in window.file_label.text()
 
@@ -154,7 +159,7 @@ def test_完整清单的筛选框能用(window, tmp_path):
 
 def test_格式化预览不写文件(window, tmp_path):
     src = sample(tmp_path, paragraphs=[
-        ("图2.1油茶果实", None, "center", "宋体", None, 10.5)])
+        ("图2.1示例植物", None, "center", "宋体", None, 10.5)])
     window.set_input(str(src))
     window.dry_box.setChecked(True)
     window.start_format()
@@ -226,9 +231,9 @@ def test_位置可以选中并复制(window, tmp_path):
 
 def test_位置串去掉段号和首个():
     """界面显示/复制的位置只留可搜索的文字，段号不该让人手动删。"""
-    assert app_module.clean_location("首个：1.1 油茶概述（段146）") == "1.1 油茶概述"
-    assert app_module.clean_location("首个：1.1 油茶概述…（段146）") == "1.1 油茶概述"
-    assert app_module.clean_location("表格2（表2.1 洗脱梯度）") == "表2.1 洗脱梯度"
+    assert app_module.clean_location("首个：1.1 示例植物概述（段146）") == "1.1 示例植物概述"
+    assert app_module.clean_location("首个：1.1 示例植物概述…（段146）") == "1.1 示例植物概述"
+    assert app_module.clean_location("表格2（表2.1 示例数据）") == "表2.1 示例数据"
 
 
 def test_提示类不标支持自动排版(window, tmp_path):

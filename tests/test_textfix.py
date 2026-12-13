@@ -93,7 +93,7 @@ def test_位置映射与段落文本一致(tmp_path):
 
     对不上就会改到隔壁的字——这是这一层最危险的 bug。
     """
-    path = make_doc(tmp_path, ["表2.1", "洗脱梯度"], "含制表符\t的段落")
+    path = make_doc(tmp_path, ["表2.1", "示例数据"], "含制表符\t的段落")
     doc = load(path)
     for p in doc.paragraphs:
         assert flatten(p.element)[0] == p.text
@@ -137,9 +137,9 @@ def test_fldSimple里的节点也算域内(tmp_path):
 # 一、题注缺空格
 # --------------------------------------------------------------------------
 def test_题注缺空格_同节点内插入(tmp_path, rules):
-    path = make_doc(tmp_path, "图2.1油茶果实发育")
+    path = make_doc(tmp_path, "图2.1示例植物发育")
     doc, changes, _ = run_fix(path, rules)
-    assert after(doc)[0] == "图2.1 油茶果实发育"
+    assert after(doc)[0] == "图2.1 示例植物发育"
     assert any("题注" in c.what for c in changes)
     # 同一个 w:t 里从中间插空格，不在首尾，不需要 xml:space
     assert flatten(doc.paragraphs[0].element)[1][0][0].get(XML_SPACE) is None
@@ -150,15 +150,15 @@ def test_题注缺空格_跨节点挂到图号末尾并加preserve(tmp_path, rul
 
     这时节点末位成了空格，必须补 xml:space="preserve"，
     否则 Word 渲染时把空格吃掉，题注看着还是没改。
-    实测某样本论文里有 2 处正是这种跨节点的。
+    实测某份论文里有 2 处正是这种跨节点的。
     """
-    path = make_doc(tmp_path, ["表3.1", "洗脱梯度"])
+    path = make_doc(tmp_path, ["表3.1", "示例数据"])
     doc, _, _ = run_fix(path, rules)
     ts = list(doc.paragraphs[0].element.iter(f"{W}t"))
     assert ts[0].text == "表3.1 "
     assert ts[0].get(XML_SPACE) == "preserve"
-    assert ts[1].text == "洗脱梯度"
-    assert after(doc)[0] == "表3.1 洗脱梯度"
+    assert ts[1].text == "示例数据"
+    assert after(doc)[0] == "表3.1 示例数据"
 
 
 def test_题注空格数由规则决定(tmp_path, rules):
@@ -171,21 +171,21 @@ def test_题注空格数由规则决定(tmp_path, rules):
 
     patched = copy.deepcopy(rules)
     patched["styles"]["figure_caption"]["gap_after_number"] = 2
-    path = make_doc(tmp_path, "图2.1油茶果实发育")
+    path = make_doc(tmp_path, "图2.1示例植物发育")
     doc, changes, _ = run_fix(path, patched)
-    assert after(doc)[0] == "图2.1  油茶果实发育", "应插两个空格"
+    assert after(doc)[0] == "图2.1  示例植物发育", "应插两个空格"
     assert any("插入 2 个半角空格" in c.new for c in changes)
 
     # 表题取自己那条，互不影响
-    path2 = make_doc(tmp_path, ["表3.1", "洗脱梯度"], name="t2.docx")
+    path2 = make_doc(tmp_path, ["表3.1", "示例数据"], name="t2.docx")
     doc2, _, _ = run_fix(path2, patched)
-    assert after(doc2)[0] == "表3.1 洗脱梯度", "表题仍是 1 个空格"
+    assert after(doc2)[0] == "表3.1 示例数据", "表题仍是 1 个空格"
 
 
 def test_题注已有空格不动(tmp_path, rules):
-    path = make_doc(tmp_path, "图2.1 油茶果实发育")
+    path = make_doc(tmp_path, "图2.1 示例植物发育")
     doc, changes, _ = run_fix(path, rules)
-    assert after(doc)[0] == "图2.1 油茶果实发育"
+    assert after(doc)[0] == "图2.1 示例植物发育"
     assert not changes
 
 
@@ -204,7 +204,7 @@ def test_域内的题注不改(tmp_path, rules):
     p = d.paragraphs[0]
     p.runs[0].text = ""
     add_field(p, display="图2.1")
-    p.add_run("油茶果实")
+    p.add_run("示例植物")
     d.save(path)
 
     doc, changes, notes = run_fix(path, rules)
@@ -216,16 +216,16 @@ def test_域内的题注不改(tmp_path, rules):
 # 二、异常字符
 # --------------------------------------------------------------------------
 def test_NBSP换半角空格(tmp_path, rules):
-    path = make_doc(tmp_path, "Camellia oleifera" + NBSP + "Abel. 是油茶")
+    path = make_doc(tmp_path, "Examplea plantus" + NBSP + "Author. 是示例植物")
     doc, changes, _ = run_fix(path, rules)
-    assert after(doc)[0] == "Camellia oleifera Abel. 是油茶"
+    assert after(doc)[0] == "Examplea plantus Author. 是示例植物"
     assert any("NBSP" in c.what for c in changes)
 
 
 def test_NBSP在词尾时补preserve(tmp_path, rules):
     """换出来的空格落在节点末尾，不加 preserve 会被 Word 吃掉，
     前后两个单词会被粘在一起——这是实测踩到的。"""
-    path = make_doc(tmp_path, ["genes (e.g.," + NBSP, "CoEXPA2) expressed"])
+    path = make_doc(tmp_path, ["genes (e.g.," + NBSP, "DemoGene2) expressed"])
     doc, _, _ = run_fix(path, rules)
     node = list(doc.paragraphs[0].element.iter(f"{W}t"))[0]
     assert node.text == "genes (e.g., "
@@ -234,10 +234,10 @@ def test_NBSP在词尾时补preserve(tmp_path, rules):
 
 def test_NBSP在词首时补preserve(tmp_path, rules):
     """换出来的空格落在节点开头，同样要保（首尾是两个独立分支）。"""
-    path = make_doc(tmp_path, ["Camellia oleifera", NBSP + "Abel. 是油茶"])
+    path = make_doc(tmp_path, ["Examplea plantus", NBSP + "Author. 是示例植物"])
     doc, _, _ = run_fix(path, rules)
     node = list(doc.paragraphs[0].element.iter(f"{W}t"))[1]
-    assert node.text == " Abel. 是油茶"
+    assert node.text == " Author. 是示例植物"
     assert node.get(XML_SPACE) == "preserve"
 
 
@@ -414,7 +414,7 @@ def test_run与w_t节点数量不变(tmp_path, rules):
 
     合并 run 会静默销毁 Zotero 引用域（实测 105 条 → 98 条，不报错）。
     """
-    path = make_doc(tmp_path, ["图2.1", "油茶(果实)" + NBSP + "变化"])
+    path = make_doc(tmp_path, ["图2.1", "示例植物(果实)" + NBSP + "变化"])
     before = load(path)
     n_r = len(list(before.root.iter(f"{W}r")))
     n_t = len(list(before.root.iter(f"{W}t")))
@@ -425,7 +425,7 @@ def test_run与w_t节点数量不变(tmp_path, rules):
 
 
 def test_域标记与instrText逐字节不变(tmp_path, rules):
-    path = make_doc(tmp_path, "图2.1油茶", "(国家基金)")
+    path = make_doc(tmp_path, "图2.1示例植物", "(示例基金)")
     d = Document(path)
     add_field(d.paragraphs[1])
     d.save(path)
@@ -449,7 +449,7 @@ def test_跑两遍没有新改动(tmp_path, rules):
     """
     from formatter import apply
 
-    src = make_doc(tmp_path, ["图2.1", "油茶(果实)" + NBSP + "变化"],
+    src = make_doc(tmp_path, ["图2.1", "示例植物(果实)" + NBSP + "变化"],
                    "进样量 10 " + MICRO_BAD + "L;见文献[1]。")
     first = tmp_path / "first.docx"
     apply(src, rules, first)
@@ -467,7 +467,7 @@ def test_检查器报的题注缺空格_修复后不再报(tmp_path, rules):
     from check_docx import run_check
     from formatter import apply
 
-    path = make_doc(tmp_path, "图2.1油茶果实", "表3.1洗脱梯度", "图2.2 已有空格")
+    path = make_doc(tmp_path, "图2.1示例植物", "表3.1示例数据", "图2.2 已有空格")
     rep, _, _ = run_check(str(path), rules)
     warned = [i for i in rep.items if i["category"].endswith("题格式")]
     assert len(warned) == 2, f"检查器应报 2 处，实际 {len(warned)}"
@@ -498,8 +498,8 @@ def test_检查器报的异常字符_修复后不再报(tmp_path, rules):
 
 def test_题注判据只有一份实现():
     """检查器与格式化器共用 caption_gap_pos，避免一处改了一处没改。"""
-    assert caption_gap_pos("图2.1油茶", "图") is not None
-    assert caption_gap_pos("图2.1 油茶", "图") is None
-    assert caption_gap_pos("表3.1洗脱", "表") is not None
-    assert caption_gap_pos("表3.1洗脱", "图") is None
+    assert caption_gap_pos("图2.1示例植物", "图") is not None
+    assert caption_gap_pos("图2.1 示例植物", "图") is None
+    assert caption_gap_pos("表3.1示例数据", "表") is not None
+    assert caption_gap_pos("表3.1示例数据", "图") is None
     assert caption_gap_pos("图2.1", "图") is not None, "全程无空格也算缺"

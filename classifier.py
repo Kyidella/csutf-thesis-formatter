@@ -28,22 +28,39 @@ ANCHORS = [
 ]
 
 # ---- 与位置无关的文本标记 ----
-TEXT_RULES = [
-    (re.compile(r"^\s*续\s*表"), "table_continued"),
-    (re.compile(r"^\s*表\s*\d+[.\-–]\d+"), "table_caption"),
-    (re.compile(r"^\s*Tab(?:le)?\.?\s*\d+[.\-–]\d+", re.I), "table_caption"),
-    (re.compile(r"^\s*图\s*\d+[.\-–]\d+"), "figure_caption"),
-    (re.compile(r"^\s*Fig(?:ure)?\.?\s*\d+[.\-–]\d+", re.I), "figure_caption"),
-    (re.compile(r"^\s*\[\s*\d+"), "reference_item"),
-    (re.compile(r"^关键词"), "abstract_keywords"),
-    (re.compile(r"^Keywords\s*:", re.I), "abstract_en_keywords"),
-    (re.compile(r"^数据来源"), "table_note"),
-    (re.compile(r"^(图片来源|注：)"), "figure_note"),
-    # 分图注：以（a）开头、同一段里还有（b）。这类段落实际是图注，
-    # 不识别就会被当正文，居中会丢、还会被套上首行缩进。
-    (re.compile(r"^\s*[（(]\s*a\s*[）)].*[（(]\s*b\s*[）)]", re.I),
-     "figure_note"),
-]
+# 图表题注编号格式由规则文件里的 styles.*.numbering 选。目前规则只有
+# “chapter”（图1.1 / 表2.2）；以后要加连续编号，在这里加一组正则即可。
+CAPTION_PATTERNS = {
+    "chapter": {
+        "table_zh": re.compile(r"^\s*表\s*(\d+)[.\-–](\d+)"),
+        "table_en": re.compile(r"^\s*Tab(?:le)?\.?\s*(\d+)[.\-–](\d+)", re.I),
+        "figure_zh": re.compile(r"^\s*图\s*(\d+)[.\-–](\d+)"),
+        "figure_en": re.compile(r"^\s*Fig(?:ure)?\.?\s*(\d+)[.\-–](\d+)", re.I),
+    },
+}
+DEFAULT_CAPTION_PATTERNS = CAPTION_PATTERNS["chapter"]
+
+
+def _text_rules(caption_pats=None):
+    p = caption_pats or DEFAULT_CAPTION_PATTERNS
+    return [
+        (re.compile(r"^\s*续\s*表"), "table_continued"),
+        (p["table_zh"], "table_caption"),
+        (p["table_en"], "table_caption"),
+        (p["figure_zh"], "figure_caption"),
+        (p["figure_en"], "figure_caption"),
+        (re.compile(r"^\s*\[\s*\d+"), "reference_item"),
+        (re.compile(r"^关键词"), "abstract_keywords"),
+        (re.compile(r"^Keywords\s*:", re.I), "abstract_en_keywords"),
+        (re.compile(r"^数据来源"), "table_note"),
+        # 图注常见三种写法：图片来源、注：、Note:（中英文冒号都算）。
+        (re.compile(r"^(图片来源|注\s*[：:]|Note[s]?\s*[：:])", re.I),
+         "figure_note"),
+        # 分图注：以（a）开头、同一段里还有（b）。这类段落实际是图注，
+        # 不识别就会被当正文，居中会丢、还会被套上首行缩进。
+        (re.compile(r"^\s*[（(]\s*a\s*[）)].*[（(]\s*b\s*[）)]", re.I),
+         "figure_note"),
+    ]
 
 # 标题候选的排除条件：太长、或带句末/句中标点，就不是标题
 NOT_HEADING_TAIL = re.compile(r"[。！？；，,;]$")
@@ -67,6 +84,7 @@ STYLE_HEADING = re.compile(r"heading\s*(\d)", re.I)
 LONE_HEADINGS = {"摘要", "abstract", "目录", "参考文献", "致谢", "结论"}
 
 COVER_FIELD_LABELS = ("作者姓名", "导师姓名", "培养学院", "学科名称",
+                      "类别（领域）名称", "类别(领域)名称", "类别领域名称",
                       "研究方向", "提交日期")
 
 
@@ -151,14 +169,19 @@ def is_toc_entry(p):
     return bool(re.search(r"[.·]{3,}", p.text))
 
 
-def classify(doc):
-    """返回 list[Classified]，顺序与 doc.paragraphs 一致。"""
+def classify(doc, caption_pats=None):
+    """返回 list[Classified]，顺序与 doc.paragraphs 一致。
+
+    caption_pats 由规则文件的 numbering 决定（见 check_docx.caption_patterns）；
+    传 None 时用默认的按章编号，保持旧调用方行为不变。
+    """
+    text_rules = _text_rules(caption_pats)
     rows = []
     ctx_key = None          # 当前区段的默认正文类型
     in_toc = False          # 是否处在目录区
 
     # 首个章节锚点之前是封面（含题名页、原创性声明等）。
-    # 样本里封面段落被手动设过大纲级别 0，不挡住就会误判成一级标题。
+    # 有的封面段落被手动设过大纲级别 0，不挡住就会误判成一级标题。
     first_anchor = None
     for p in doc.paragraphs:
         t = p.text.strip()
@@ -206,7 +229,7 @@ def classify(doc):
             in_toc = False        # 遇到目录之外的内容，目录区结束
 
         # --- 3. 与位置无关的文本标记 ---
-        hit = next((k for pat, k in TEXT_RULES if pat.match(t)), None)
+        hit = next((k for pat, k in text_rules if pat.match(t)), None)
         if hit:
             rows.append(Classified(p.index, hit, None, f"文本标记 {hit}", p))
             continue

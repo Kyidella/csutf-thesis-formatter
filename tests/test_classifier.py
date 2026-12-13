@@ -16,9 +16,9 @@ def test_摘要之后的普通段落归为摘要正文():
     """这是分组器存在的理由：摘要正文和正文长得一模一样。"""
     ks = keys([
         make_para(0, "摘  要"),
-        make_para(1, "本文研究了油茶果实的滞育机制，发现在低温条件下……"),
+        make_para(1, "本文研究了示例植物的生长机制，发现在低温条件下……"),
         make_para(2, "ABSTRACT"),
-        make_para(3, "This study investigates the diapause of Camellia oleifera."),
+        make_para(3, "This study investigates the growth of Examplea plantus."),
     ])
     assert ks[0] == "abstract_title"
     assert ks[1] == "abstract_body", "摘要下面的普通文字必须归摘要正文，不是正文"
@@ -29,8 +29,8 @@ def test_摘要之后的普通段落归为摘要正文():
 def test_参考文献之后的条目归为参考文献():
     ks = keys([
         make_para(0, "参考文献"),
-        make_para(1, "[1] 曹凌．中国佛教疑伪经综录[M]．上海：上海古籍出版社，2011：19."),
-        make_para(2, "陈永忠. 我国油茶科技进展[J]. 中南林业科技大学学报, 2023."),
+        make_para(1, "[1] 张三．示例著作[M]．北京：示例出版社，2020：19."),
+        make_para(2, "张三. 示例植物研究进展[J]. 示例学报, 2024."),
         make_para(3, "致  谢"),
         make_para(4, "感谢导师的悉心指导，感谢同门在实验中的帮助。"),
     ])
@@ -54,9 +54,9 @@ def test_表格内段落不判标题():
 def test_封面区不判标题():
     """封面段落常被手动设大纲级别，不挡住就会误判成一级标题。"""
     ks = keys([
-        make_para(0, "油茶果实前期滞育研究", outline_level=0),
+        make_para(0, "示例植物生长规律研究", outline_level=0),
         make_para(1, "by", outline_level=0),
-        make_para(2, "Associate Professor LI Ning", outline_level=0),
+        make_para(2, "Associate Professor ZHANG San", outline_level=0),
         make_para(3, "摘  要"),
         make_para(4, "正文内容。"),
     ])
@@ -135,7 +135,7 @@ def test_图题表题跨区段仍能识别():
     ks = keys([
         make_para(0, "摘  要"),
         make_para(1, "图1.1 技术路线"),
-        make_para(2, "表2.1 洗脱梯度"),
+        make_para(2, "表2.1 示例数据"),
         make_para(3, "续表2.1 表名"),
     ])
     assert ks[1] == "figure_caption"
@@ -152,10 +152,16 @@ def test_英文图题表题和分图注也能识别():
         make_para(0, "Figure 1.1 Technical route"),
         make_para(1, "Table2.1 Elution gradients"),
         make_para(2, "(a) Phenotypic characteristics; (b) Average fruit weight"),
+        make_para(3, "注：Bright field 表示明场"),
+        make_para(4, "Note：Scale bars = 50 um"),
+        make_para(5, "note: scale bars = 50 um"),
     ])
     assert ks[0] == "figure_caption"
     assert ks[1] == "table_caption"
     assert ks[2] == "figure_note"
+    assert ks[3] == "figure_note"
+    assert ks[4] == "figure_note"
+    assert ks[5] == "figure_note"
 
 
 def test_致谢右对齐落款单独归类():
