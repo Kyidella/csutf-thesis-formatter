@@ -72,6 +72,31 @@ def test_标题西文字体正确不报错(tmp_path, rules):
     assert not msgs(rep, "西文字体")
 
 
+def test_纯英文段不报中文字体(tmp_path, rules):
+    """英文摘要段落里 eastAsia 字体槽不参与渲染，不该报“中文字体不符”。"""
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("ABSTRACT", None, "center", "Times New Roman", "Times New Roman", 18),
+        ("This study investigates Examplea plantus.", None, "both",
+         "仿宋", "Arial", 12),
+    ])
+    rep, _, _ = run_check(p, rules)
+    assert not [m for m in msgs(rep, "中文字体") if "英文摘要内容" in m], \
+        msgs(rep, "中文字体")
+    assert any("英文摘要内容" in m for m in msgs(rep, "西文字体")), \
+        "西文字体不符合时仍应报出来"
+
+
+def test_纯中文标题不报西文字体(tmp_path, rules):
+    """只有中文的标题没有字母数字，西文字体槽不影响显示。"""
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("摘  要", None, "center", "黑体", "黑体", 18),
+        ("中文摘要内容。", None, "both", "宋体", "Times New Roman", 12),
+    ])
+    rep, _, _ = run_check(p, rules)
+    assert not [m for m in msgs(rep, "西文字体") if "摘要" in m], \
+        msgs(rep, "西文字体")
+
+
 def test_标题对齐不符被抓到(tmp_path, rules):
     """规范要求标题两端对齐，用左对齐会报出来。"""
     p = build_docx(tmp_path / "t.docx", paragraphs=[
@@ -87,6 +112,18 @@ def test_中英题注编号不一致报错(tmp_path, rules):
     ])
     rep, _, _ = run_check(p, rules)
     assert msgs(rep, "中英题注不符", "error")
+
+
+def test_重复题注编号明确说重复(tmp_path, rules):
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("图1.1 甲", None, "center", "宋体", "Times New Roman", 10.5),
+        ("Fig 1.1 A", None, "center", "宋体", "Times New Roman", 10.5),
+        ("图1.1 乙", None, "center", "宋体", "Times New Roman", 10.5),
+        ("Fig 1.1 B", None, "center", "宋体", "Times New Roman", 10.5),
+    ])
+    rep, _, _ = run_check(p, rules)
+    hit = msgs(rep, "编号顺序", "error")
+    assert any("重复" in m for m in hit), hit
 
 
 def test_图号后缺空格被抓到(tmp_path, rules):

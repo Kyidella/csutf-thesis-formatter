@@ -21,7 +21,7 @@
 | `gui_worker.py` | 界面的后台线程与错误翻译（不 import 控件，可无头测试） |
 | `build_exe.py` | 一条命令打包成单文件 exe |
 | `exp/` | 对照实验的脚本与产物 |
-| `tests/` | 204 条测试 + 变异测试（46 处） |
+| `tests/` | 207 条测试 + 变异测试（46 处） |
 
 规则在 `rules/中南林科大_硕士_学术学位_理工类.yaml`，来源是学校模板 `word/comments.xml` 里的 **39 条批注**。
 
@@ -107,7 +107,7 @@ QtCore/QtWidgets，双击起得来。
 ## 测试
 
 ```bash
-python -m pytest tests/            # 204 条
+python -m pytest tests/            # 207 条
 python tests/mutation_check.py     # 故意改坏源码，看测试抓不抓得到
 ```
 

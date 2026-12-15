@@ -15,8 +15,8 @@ https://github.com/Kyidella/csutf-thesis-formatter
 
 在 Releases 页面下载：
 
-- `ThesisFormatter-v0.3.3.exe`：单文件，双击即用。
-- `ThesisFormatter-v0.3.3-portable.zip`：解压后运行里面的 exe。不会往系统临时目录写文件，也不容易被杀毒软件误报。
+- `ThesisFormatter-v0.3.4.exe`：单文件，双击即用。
+- `ThesisFormatter-v0.3.4-portable.zip`：解压后运行里面的 exe。不会往系统临时目录写文件，也不容易被杀毒软件误报。
 
 适用于 Windows 10/11。单文件版第一次启动会先解压，需要等几秒。
 

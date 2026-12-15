@@ -21,6 +21,13 @@ from classifier import (CAPTION_PATTERNS, COVER_FIELD_LABELS, NUM_PATTERNS,
 from docmodel import W, has_drawing, has_inline_drawing, load, stage
 from textfix import caption_gap_pos, punct_fixes
 
+# 判断段落的字体槽位“看不看得见”：只有中文/全角字符才受中文字体（eastAsia）
+# 影响，拉丁字母和数字才受西文字体（ascii）影响。纯英文段落里的 eastAsia
+# 是旧稿遗留值，不参与渲染，拿它去比对“规范要求宋体”只会是噪声。
+FONT_CN_CHARS = re.compile(
+    r"[⺀-⻿　-〿㐀-䶿一-鿿豈-﫿＀-￯]")
+FONT_EN_CHARS = re.compile(r"[A-Za-z0-9]")
+
 
 # --------------------------------------------------------------------------
 # 异常 → 人能看懂的中文
@@ -987,8 +994,12 @@ def check_numbering(rows, rules, rep):
         for num, idx, _ in lst:
             ch, sub = (int(x) for x in num.split("."))
             if ch in last and sub <= last[ch][0]:
-                rep.add("error", "编号顺序",
-                        f"{name}{num} 出现在 {name}{last[ch][1]} 之后，编号未递增",
+                if sub == last[ch][0]:
+                    msg = f"{name}{num} 与前面的 {name}{last[ch][1]} 编号重复"
+                else:
+                    msg = (f"{name}{num} 出现在 {name}{last[ch][1]} 之后，"
+                           "编号未递增")
+                rep.add("error", "编号顺序", msg,
                         loc=f"{text_of(idx)}（段{idx}）")
             last[ch] = (sub, num)
 
@@ -1215,12 +1226,19 @@ def check_styles(doc, rows, rules, rep):
             # 图片段落排版时有意跳过（套正文样式会把嵌入型图片裁掉），
             # 那就不能用样式规范去要求它——报了也没法改，只是噪声。
             continue
-        rec = seen.setdefault(key, {"n": 0, "sizes": {}, "fonts": {}, "fonts_en": {},
+        rec = seen.setdefault(key, {"n": 0, "n_cjk": 0, "n_latin": 0,
+                                    "sizes": {}, "fonts": {}, "fonts_en": {},
                                     "metrics": {}, "bad_src": {}, "conflict": {},
                                     "field_bad": set(),
                                     "first": p.index, "first_para": p})
         rec["n"] += 1
         rule = want[key]
+        has_cjk = bool(FONT_CN_CHARS.search(p.text))
+        has_latin = bool(FONT_EN_CHARS.search(p.text))
+        if has_cjk:
+            rec["n_cjk"] += 1
+        if has_latin:
+            rec["n_latin"] += 1
 
         # 含引用域的段排版器不碰。如果它的不符项只落在这类段上，
         # 报告必须标“建议手动修改”，不能承诺自动排。
@@ -1247,13 +1265,13 @@ def check_styles(doc, rows, rules, rep):
                 _bump_src(rec, "size_pt", p.format_src.get("size_pt"))
                 if p.has_field:
                     rec["field_bad"].add("size_pt")
-        if p.font_cn:
+        if p.font_cn and has_cjk:
             rec["fonts"][p.font_cn] = rec["fonts"].get(p.font_cn, 0) + 1
             if rule.get("font_cn") and p.font_cn != rule["font_cn"]:
                 _bump_src(rec, "font_cn", p.format_src.get("font_cn"))
                 if p.has_field:
                     rec["field_bad"].add("font_cn")
-        if p.font_ascii:
+        if p.font_ascii and has_latin:
             rec["fonts_en"][p.font_ascii] = rec["fonts_en"].get(p.font_ascii, 0) + 1
             if rule.get("font_en") and p.font_ascii != rule["font_en"]:
                 _bump_src(rec, "font_ascii", p.format_src.get("font_ascii"))
@@ -1269,10 +1287,11 @@ def check_styles(doc, rows, rules, rep):
     unresolved = {}
     for key, info in seen.items():
         rule = want[key]
-        for attr, dk in (("size_pt", "sizes"), ("font_cn", "fonts"),
-                         ("font_en", "fonts_en")):
-            if rule.get(attr) is not None and info["n"]:
-                miss = info["n"] - sum(info[dk].values())
+        for attr, dk, nk in (("size_pt", "sizes", "n"),
+                             ("font_cn", "fonts", "n_cjk"),
+                             ("font_en", "fonts_en", "n_latin")):
+            if rule.get(attr) is not None and info[nk]:
+                miss = info[nk] - sum(info[dk].values())
                 if miss:
                     unresolved[attr] = unresolved.get(attr, 0) + miss
 
