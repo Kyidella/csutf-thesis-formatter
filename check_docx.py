@@ -185,6 +185,7 @@ FIX_KIND = {
     # 声明页与图表题注：内容/版式问题，不自动改
     "原创性声明": None,
     "图表缺题注": None,
+    "缺英文题注": None,
     # 内容/结构类检查：只报告，不改
     "标题序号": None,
     "关键词格式": None,
@@ -785,6 +786,60 @@ def check_missing_captions(doc, rows, rules, rep):
             rep.add("warn", "图表缺题注",
                     "图片缺少题注（规范要求“图N.N 图名”放在图片下方）",
                     loc=para_loc(p))
+
+
+def _caption_lines(text):
+    """段落里的题注行。中英文写在同一段时用软回车分行（样本常见）。"""
+    return [x.strip() for x in text.splitlines() if x.strip()]
+
+
+def check_bilingual_captions(rows, rules, rep):
+    """中文图题/表题要有对应的英文对照。
+
+    新版模板批注：图名/表名需中英文对照翻译。只查中文题注有没有配英文题注：
+      - 英文题注通常紧跟在中文题注下一段；
+      - 图和英文题注之间可能隔着一行中文图注（注：… / Note: …）；
+      - 也可能写在同一段里，中间是软回车（图N.N …\\nFig.N.N …）。
+    英文题注编号不一致由 check_numbering 的“中英题注不符”报，这里只管缺不缺。
+    """
+    pats = caption_patterns(rules)
+    styles = rules.get("styles") or {}
+    groups = (("figure_caption", pats["figure_zh"], pats["figure_en"], "图",
+               "图名需中英文对照翻译"),
+              ("table_caption", pats["table_zh"], pats["table_en"], "表",
+               "表名需中英文对照翻译"))
+    for key, zh_pat, en_pat, label, rule_text in groups:
+        rule = styles.get(key) or {}
+        if not rule.get("bilingual", True):
+            continue
+        miss = []
+        for i, r in enumerate(rows):
+            if r.key != key:
+                continue
+            lines = _caption_lines(r.para.text)
+            if not any(zh_pat.match(x) for x in lines):
+                continue
+            if any(en_pat.match(x) for x in lines):
+                continue
+            ok = False
+            seen = 0
+            for q in rows[i + 1:]:
+                q_lines = _caption_lines(q.para.text)
+                if not q_lines:
+                    continue
+                seen += 1
+                if any(en_pat.match(x) for x in q_lines):
+                    ok = True
+                    break
+                if seen >= 4:
+                    break
+            if not ok:
+                miss.append(r.para)
+        if miss:
+            rep.add("warn", "缺英文题注",
+                    f"{len(miss)} 个中文{label}题缺英文对照"
+                    f"（规范要求{rule_text}）",
+                    loc=para_loc(miss[0]))
 
 
 def check_image_table_layout(doc, rows, rules, rep):
@@ -1817,6 +1872,7 @@ def run_check(input_path, rules, report_path=None, rules_path=None, on_stage=Non
         ("图表缺题注", lambda: check_missing_captions(doc, rows, rules, rep)),
         ("图片与表格布局", lambda: check_image_table_layout(doc, rows, rules, rep)),
         ("题注标点", lambda: check_caption_punct(rows, rules, rep)),
+        ("缺英文题注", lambda: check_bilingual_captions(rows, rules, rep)),
         ("英文标点", lambda: check_en_punct_space(rows, rep)),
         ("标题字距", lambda: check_title_gap(rows, rules, rep)),
         ("内容与结构要求", lambda: check_content_requirements(doc, rows, rules, rep)),

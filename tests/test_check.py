@@ -559,6 +559,34 @@ def test_中英双语表题不算缺题注(tmp_path, rules):
         msgs(rep, "图表缺题注")
 
 
+def test_缺英文题注会被报出(tmp_path, rules):
+    """新版模板批注：图名/表名需中英文对照翻译。只有中文题注要报。"""
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("图1.1 技术路线", None, "center", "宋体", "Times New Roman", 10.5),
+        ("表1.1 实验试剂",),
+    ])
+    rep, _, _ = run_check(p, rules)
+    hits = msgs(rep, "缺英文题注")
+    assert any("中文图题" in x for x in hits), hits
+    assert any("中文表题" in x for x in hits), hits
+
+
+def test_中英双语题注不报缺英文(tmp_path, rules):
+    """英文题注紧跟在下一段、隔一行图注、或写在同一段（软回车）都算有对照。"""
+    p = build_docx(tmp_path / "t.docx", paragraphs=[
+        ("图1.1 技术路线", None, "center", "宋体", "Times New Roman", 10.5),
+        ("Fig 1.1 Technical route", None, "center", "宋体", "Times New Roman", 10.5),
+        ("图1.2 试验流程",),
+        ("注：本图数据来自示例。",),
+        ("Figure 1.2 Test flow",),
+        ("图1.3 结果\nFigure 1.3 Results",),
+        ("表2.1 实验试剂",),
+        ("Table 2.1 Reagents",),
+    ], add_table=True)
+    rep, _, _ = run_check(p, rules)
+    assert not msgs(rep, "缺英文题注"), msgs(rep, "缺英文题注")
+
+
 def test_图注跨页只提示并给位置(tmp_path, rules):
     """用户明确要求图注跨页只提示、手动改，不自动改。"""
     p = build_docx(tmp_path / "t.docx",

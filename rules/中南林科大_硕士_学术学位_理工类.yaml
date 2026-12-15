@@ -1,6 +1,6 @@
 # 中南林业科技大学 硕士学位论文（学术学位 · 理工类）格式规则
 #
-# 来源：学校 2026-04-23 版模板 word/comments.xml 中的 39 条批注（规范正文）
+# 来源：学校 2026-12-14 版模板 word/comments.xml 中的 39 条批注（规范正文）
 #       + 模板正文的直接格式（用于交叉校验字号映射，已逐条核对一致）
 #
 # 字号换算：初42 小初36 一26 小一24 二22 小二18 三16 小三15 四14 小四12 五10.5 小五9
@@ -11,8 +11,8 @@ meta:
   degree: 硕士
   degree_type: 学术学位
   discipline: 理工类
-  template: 中南林科大_硕士_学术学位_理工类.docx
-  spec_date: "2026-04-23"
+  template: 中南林业科技大学硕士学术学位论文模板-理工类.doc
+  spec_date: "2026-12-14"
   spec_source: word/comments.xml
 
 page:
@@ -422,7 +422,8 @@ styles:
     line_spacing: {type: exact, value: 20.0}
     numbering: chapter       # 图1.1 / 图2.2 / 图n.n
     gap_after_number: 1      # 图号后空 1 个空格
-    note: 图名中不使用标点，图名后不加标点；图片以嵌入式插入并居中
+    bilingual: true          # 图名需中英文对照翻译（只检查，不自动改）
+    note: 图名需中英文对照翻译；图名中不使用标点，图名后不加标点；图片以嵌入式插入并居中
 
   figure_note:
     desc: 图注 / 图片来源说明（位于图题之下）
@@ -453,7 +454,8 @@ styles:
     line_spacing: {type: exact, value: 20.0}
     numbering: chapter       # 表1.1
     gap_after_number: 1
-    note: 表格居中；表名中不使用标点，表名后不加标点
+    bilingual: true          # 表名需中英文对照翻译（只检查，不自动改）
+    note: 表名需中英文对照翻译；表格居中；表名中不使用标点，表名后不加标点
 
   table_note:
     desc: 表注 / 数据来源说明
@@ -672,7 +674,7 @@ reference_count:
 # ---------------------------------------------------------------------------
 fallback:
   source: 某 2025 年答辩样本（学生真实论文，因隐私不随仓库分发）
-  note: 该样本为 2025 年 6 月论文，早于 2026-04-23 版模板，仅供参考；与规范冲突时以规范为准
+  note: 该样本为 2025 年 6 月论文，早于 2026-12-14 版模板，仅供参考；与规范冲突时以规范为准
   items:
     - key: heading1_number_style
       issue: 规范只说"序号和标题间空 2 格"，未明说序号形式

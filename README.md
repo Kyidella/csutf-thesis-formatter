@@ -15,8 +15,8 @@ https://github.com/Kyidella/csutf-thesis-formatter
 
 在 Releases 页面下载：
 
-- `ThesisFormatter-v0.3.2.exe`：单文件，双击即用。
-- `ThesisFormatter-v0.3.2-portable.zip`：解压后运行里面的 exe。不会往系统临时目录写文件，也不容易被杀毒软件误报。
+- `ThesisFormatter-v0.3.3.exe`：单文件，双击即用。
+- `ThesisFormatter-v0.3.3-portable.zip`：解压后运行里面的 exe。不会往系统临时目录写文件，也不容易被杀毒软件误报。
 
 适用于 Windows 10/11。单文件版第一次启动会先解压，需要等几秒。
 
@@ -48,7 +48,7 @@ https://github.com/Kyidella/csutf-thesis-formatter
 
 - 页面与分节：页边距、纸张大小、页眉页脚、页码、脚注。
 - 标题与正文：字体、字号、行距、段前段后、缩进、对齐、标题序号、分页。
-- 图表与题注：题注编号、中英题注一致、缺题注、图片与表格布局、题注标点、图题图注分页。
+- 图表与题注：题注编号、中英题注一致、缺题注、缺英文对照、图片与表格布局、题注标点、图题图注分页。
 - 摘要、目录、参考文献、致谢、封面与原创性声明。
 - 标点、异常字符、关键词格式、英文摘要标点、英文题目大小写。
 
